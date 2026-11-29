@@ -354,10 +354,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setOnClickListener { setMatMode(false) }
             addView(matCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
-        setContentView(FrameLayout(this).apply {
+        val frameRoot = FrameLayout(this).apply {
             addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(matOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        })
+        }
+        setContentView(frameRoot)
+        SahlCore.applySafeInsets(frameRoot)
         if (savedInstanceState?.getBoolean("settingsOpen", false) == true) showSettings(true)
 
         // show the last saved position immediately (works offline); GPS refines it
