@@ -20,6 +20,7 @@ import java.util.Locale
  */
 object Reminders {
     private const val CHANNEL = "sun_over_kaaba_chime"
+    const val ACTION_REMINDER = "com.aly.trueqibla.ACTION_REMINDER"
 
     fun enabled(ctx: Context) = ctx.getSharedPreferences("qibla", Context.MODE_PRIVATE).getBoolean("remind", false)
 
@@ -29,7 +30,10 @@ object Reminders {
     }
 
     private fun pending(ctx: Context, code: Int, ev: Long, kind: String): PendingIntent {
-        val i = Intent(ctx, ReminderReceiver::class.java).putExtra("ev", ev).putExtra("kind", kind)
+        val i = Intent(ctx, ReminderAlarmReceiver::class.java)
+            .setAction(ACTION_REMINDER)
+            .putExtra("ev", ev)
+            .putExtra("kind", kind)
         return PendingIntent.getBroadcast(ctx, code, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
@@ -72,12 +76,22 @@ object Reminders {
     }
 }
 
-/** Fires the reminder, then schedules the next one. Also reschedules after the phone restarts. */
+/** Reschedules reminders after device reboot. */
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) {
-            val ev = intent.getLongExtra("ev", 0L)
-            if (ev > 0 && Reminders.enabled(context)) Reminders.notify(context, ev, intent.getStringExtra("kind") ?: "soon")
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+            Reminders.scheduleNext(context)
+        }
+    }
+}
+
+/** Non-exported alarm receiver: fires the reminder and schedules the next one. */
+class ReminderAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Reminders.ACTION_REMINDER) return
+        val ev = intent.getLongExtra("ev", 0L)
+        if (ev > 0 && Reminders.enabled(context)) {
+            Reminders.notify(context, ev, intent.getStringExtra("kind") ?: "soon")
         }
         Reminders.scheduleNext(context)
     }

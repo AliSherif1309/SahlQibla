@@ -100,4 +100,13 @@ class ReliabilityTest {
         assertNull(Reliability.heading(identity.copyOf().also { it[1] = Float.NaN }, 0))
         assertNull(Reliability.heading(floatArrayOf(), 0))
     }
+
+    @Test fun moonEphemerisAndShadowAzimuthAreValid() {
+        val ms = 1704067200000L // 2024-01-01T00:00:00Z
+        val (az, alt) = Astro.moon(ms, 21.4225, 39.8262)
+        assertTrue(az.isFinite() && az in 0.0..360.0)
+        assertTrue(alt.isFinite() && alt in -90.0..90.0)
+        assertEquals(180.0, Astro.shadowAzimuth(0.0), 1e-9)
+        assertEquals(90.0, Astro.shadowAzimuth(270.0), 1e-9)
+    }
 }

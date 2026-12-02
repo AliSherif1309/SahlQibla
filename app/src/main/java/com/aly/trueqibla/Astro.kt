@@ -68,6 +68,31 @@ object Astro {
     }
 
     /**
+     * Moon azimuth/altitude in degrees (low-precision Meeus geocentric ephemeris, ~1°).
+     * Azimuth is degrees clockwise from true north [0, 360); altitude is degrees [-90, 90].
+     */
+    fun moon(ms: Long, lat: Double, lon: Double): Pair<Double, Double> {
+        val j = jd(ms)
+        val d = j - 2451545.0
+        val l = norm360(218.316 + 13.176396 * d) * D2R
+        val m = norm360(134.963 + 13.064993 * d) * D2R
+        val f = norm360(93.272 + 13.229350 * d) * D2R
+        val lam = l + (6.289 * sin(m)) * D2R
+        val beta = (5.128 * sin(f)) * D2R
+        val eps = (23.4397 - 0.0000004 * d) * D2R
+        val ra = norm360(atan2(sin(lam) * cos(eps) - tan(beta) * sin(eps), cos(lam)) * R2D)
+        val dec = asin((sin(beta) * cos(eps) + cos(beta) * sin(eps) * sin(lam)).coerceIn(-1.0, 1.0))
+        val h = (gmst(j) + lon - ra) * D2R
+        val p = lat * D2R
+        val alt = asin((sin(p) * sin(dec) + cos(p) * cos(dec) * cos(h)).coerceIn(-1.0, 1.0)) * R2D
+        val az = atan2(-cos(dec) * sin(h), sin(dec) * cos(p) - cos(dec) * cos(h) * sin(p)) * R2D
+        return Pair(norm360(az), alt)
+    }
+
+    /** Azimuth of the shadow cast by a vertical object from a celestial body at [bodyAz]. */
+    fun shadowAzimuth(bodyAz: Double): Double = norm360(bodyAz + 180.0)
+
+    /**
      * The two moments in a year when the sun passes (almost exactly) over the Kaaba (رصد القبلة):
      * the day the sun's declination equals Makkah's latitude, at Makkah's solar noon.
      * At that minute every vertical shadow, wherever the sun is up, points straight away from the Qibla.
