@@ -47,6 +47,7 @@
             </intent-filter>
         </activity>
         <receiver android:name=".UpdateCheckReceiver" android:exported="false" />
+        <receiver android:name=".ReminderAlarmReceiver" android:exported="false" />
         <receiver
             android:name=".ReminderReceiver"
             android:exported="true">
@@ -54,6 +55,21 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+        <receiver
+            android:name=".QiblaWidgetProvider"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/qibla_widget_info" />
+        </receiver>
+        <provider
+            android:name=".QiblaUnionProvider"
+            android:authorities="com.sahl.qibla.union"
+            android:exported="true"
+            android:permission="com.sahl.permission.UNION" />
         <activity android:name=".SahlCrashActivity" android:exported="false" android:process=":crash" />
     </application>
 </manifest>

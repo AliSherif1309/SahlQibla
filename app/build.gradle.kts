@@ -4,19 +4,18 @@ plugins {
 }
 
 // Release signing comes from GitHub Actions secrets (never stored in this repository).
-// Without them (e.g. a local build) the release build falls back to the debug key.
 val keystorePath: String? = System.getenv("SIGNING_KEYSTORE_PATH")
 
 android {
     namespace = "com.aly.trueqibla"
     buildFeatures { buildConfig = true }
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         // Sahl family package (code stays in com.aly.trueqibla)
         applicationId = "com.sahl.qibla"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 35
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         // Keep 100 + run so upgrades from earlier 2.x (build-20..22) builds never downgrade versionCode.
         versionCode = 100 + run
@@ -37,8 +36,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (keystorePath != null) signingConfigs.getByName("release")
-                            else signingConfigs.getByName("debug")
+            if (keystorePath != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     compileOptions {
