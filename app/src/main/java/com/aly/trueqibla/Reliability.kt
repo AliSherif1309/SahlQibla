@@ -59,4 +59,15 @@ object Reliability {
         val d = Astro.distanceKm(lat, lon)
         return d.isFinite() && d < radiusKm
     }
+
+    /**
+     * True only when the user is physically near the Kaaba (within [radiusKm]),
+     * normal [directionDefined] is suppressing the arrow due to location accuracy,
+     * and a finite great-circle bearing still exists — allowing an explicit test override.
+     */
+    fun canTestAtKaaba(lat: Double, lon: Double, accuracyM: Float, radiusKm: Double = 1.5): Boolean {
+        if (!coordinates(lat, lon)) return false
+        if (directionDefined(lat, lon, accuracyM)) return false
+        return isNearKaaba(lat, lon, radiusKm) && Astro.qibla(lat, lon).isFinite()
+    }
 }
