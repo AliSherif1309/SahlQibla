@@ -144,4 +144,17 @@ class ReliabilityTest {
         assertFalse(Reliability.canTestAtKaaba(89.95, 0.0, 100f))
         assertFalse(Reliability.canTestAtKaaba(24.7136, 46.6753, 3000f))
     }
+
+    @Test fun deviceTrimClampsWrapsAndRejectsLargeOffsets() {
+        assertEquals(4.0, Reliability.applyDeviceTrim(358.0, 6.0), 1e-9)
+        assertEquals(354.0, Reliability.applyDeviceTrim(2.0, -8.0), 1e-9)
+        assertEquals(20.0, Reliability.applyDeviceTrim(0.0, 35.0), 1e-9)
+        assertEquals(340.0, Reliability.applyDeviceTrim(0.0, -45.0), 1e-9)
+        assertEquals(15.0, Reliability.applyDeviceTrim(15.0, Double.NaN), 1e-9)
+
+        assertEquals(5.5, Reliability.computeDeviceTrim(2.0, 356.5)!!, 1e-9)
+        assertEquals(-7.0, Reliability.computeDeviceTrim(355.0, 2.0)!!, 1e-9)
+        assertNull(Reliability.computeDeviceTrim(100.0, 75.0))
+        assertNull(Reliability.computeDeviceTrim(Double.NaN, 10.0))
+    }
 }

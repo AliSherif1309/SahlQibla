@@ -8,9 +8,27 @@ object Reliability {
     const val SENSOR_MAX_AGE_MS = 1500L
     const val HOLD_MAX_AGE_MS = 30_000L
     const val SKY_HOLD_MAX_AGE_MS = 120_000L
+    const val MAX_DEVICE_TRIM_DEG = 20.0
 
     /** East declination is positive: true azimuth = magnetic azimuth + declination. */
     fun trueHeading(magnetic: Double, declination: Double) = Astro.norm360(magnetic + declination)
+
+    /** Applies a clamped device azimuth trim (±MAX_DEVICE_TRIM_DEG) to a true-north heading. */
+    fun applyDeviceTrim(trueHeadingDeg: Double, trimDeg: Double): Double {
+        if (!trueHeadingDeg.isFinite()) return trueHeadingDeg
+        val safeTrim = if (trimDeg.isFinite()) trimDeg.coerceIn(-MAX_DEVICE_TRIM_DEG, MAX_DEVICE_TRIM_DEG) else 0.0
+        return Astro.norm360(trueHeadingDeg + safeTrim)
+    }
+
+    /**
+     * Computes signed device trim (= referenceAzimuth - rawTrueHeading) when within ±MAX_DEVICE_TRIM_DEG.
+     * Returns null if inputs are non-finite or the discrepancy exceeds ±MAX_DEVICE_TRIM_DEG.
+     */
+    fun computeDeviceTrim(referenceAzimuthDeg: Double, rawTrueHeadingDeg: Double): Double? {
+        if (!referenceAzimuthDeg.isFinite() || !rawTrueHeadingDeg.isFinite()) return null
+        val delta = Astro.norm180(referenceAzimuthDeg - rawTrueHeadingDeg)
+        return if (abs(delta) <= MAX_DEVICE_TRIM_DEG) delta else null
+    }
 
     fun coordinates(lat: Double, lon: Double) =
         lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
