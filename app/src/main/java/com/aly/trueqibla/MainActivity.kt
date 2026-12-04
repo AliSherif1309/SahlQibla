@@ -753,10 +753,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             .setNegativeButton(t("Cancel", "إلغاء"), null)
 
-        if (canSaveTrim && measuredTrim != null) {
-            val trimSign = (if (measuredTrim >= 0) "+" else "") + f1(measuredTrim) + "°"
+        val trimVal = measuredTrim
+        if (canSaveTrim && trimVal != null) {
+            val trimSign = (if (trimVal >= 0) "+" else "") + f1(trimVal) + "°"
             dlg.setNeutralButton(t("Save Device Trim ($trimSign)", "حفظ تصحيح الجهاز ($trimSign)")) { _, _ ->
-                saveDeviceTrim(measuredTrim, if (shadowUseMoon) "Moon" else "Sun")
+                saveDeviceTrim(trimVal, if (shadowUseMoon) "Moon" else "Sun")
                 applySessionLock()
                 Toast.makeText(
                     this,
