@@ -1757,47 +1757,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 GOLD, GOLD_SOFT
             )
             val canLock = gameSensor != null && gameHeading != null &&
-                Reliability.fresh(SystemClock.elapsedReatural check.",
-                       "☀️ اليوم الساعة $time تكون الشمس فوق الكعبة. في تلك الدقيقة يشير كل ظل بعكس اتجاه القبلة تقريبًا — للتحقق الطبيعي.")
-            else -> t("☀️ Tomorrow at $time the sun is over the Kaaba — every shadow will point approximately away from the Qibla.",
-                      "☀️ غدًا الساعة $time تكون الشمس فوق الكعبة — سيشير كل ظل بعكس اتجاه القبلة تقريبًا.")
-        }
-    }
-
-    private fun renderShadowMode(q: Double, nowMs: Long) {
-        val (sunAz, sunAlt) = Astro.sun(nowMs, lat, lon)
-        val (moonAz, moonAlt) = Astro.moon(nowMs, lat, lon)
-        val bodyAz = if (shadowUseMoon) moonAz else sunAz
-        val bodyAlt = if (shadowUseMoon) moonAlt else sunAlt
-        val rel = Astro.norm180(q - bodyAz)
-
-        qView.shadowMode = true
-        qView.shadowBodyIsMoon = shadowUseMoon
-        qView.sunRel = null
-        qView.moonRel = null
-        qView.qiblaRel = rel.toFloat()
-        qView.ringColor = if (bodyAlt > 0) GOLD else ORANGE
-        qView.invalidate()
-
-        val deg = abs(rel).toInt()
-        val side = if (rel >= 0) t("right", "يمين") else t("left", "يسار")
-        val bodyName = if (shadowUseMoon) t("Moon", "القمر") else t("Sun", "الشمس")
-        turnTv.setTextColor(INK)
-        turnTv.text = t("Qibla is $deg° $side of the $bodyName", "القبلة $deg° $side $bodyName")
-
-        if (bodyAlt > 0) {
-            val shadowAz = Astro.shadowAzimuth(bodyAz)
-            setStatus(
-                if (shadowUseMoon) {
-                    t("🌙 Magnet-free Moon Mode: point the top of your phone toward the Moon (alt ${f1(bodyAlt)}°). The green arrow points to the Qibla.",
-                      "🌙 وضع القمر بدون مغناطيس: وجّه أعلى الهاتف نحو القمر (الارتفاع ${f1(bodyAlt)}°). السهم الأخضر يشير إلى القبلة.")
-                } else {
-                    t("☀️ Magnet-free Shadow Mode: point the top of your phone toward the Sun, OR align the dashed bottom line with a vertical object's shadow (az ${f1(shadowAz)}°).",
-                      "☀️ وضع الظل بدون مغناطيس: وجّه أعلى الهاتف نحو الشمس، أو طابِق الخط المتقطع السفلي مع ظل أي جسم عمودي (سمت ${f1(shadowAz)}°).")
-                },
-                GOLD, GOLD_SOFT
-            )
-            val canLock = gameSensor != null && gameHeading != null &&
                 Reliability.fresh(SystemClock.elapsedRealtime(), gameAt, Reliability.SENSOR_MAX_AGE_MS)
             skyTuneBtn.visibility = if (canLock) View.VISIBLE else View.GONE
             if (canLock) {
