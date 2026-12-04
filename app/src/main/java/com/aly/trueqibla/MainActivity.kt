@@ -117,31 +117,26 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // fusion
     private var offset: Double? = null      // true heading − gyro heading
-    private enum class Src { NONE, FAIR, AVG, GOOD }   // where the current direction came from
+    private enum class Src { NONE, FAIR, AVG, GOOD, SKY }   // where the current direction came from
     private var src = Src.NONE
     private var noFixSince = 0L
+    private var skyAnchorAt = 0L
+    private var skyBodyIsMoon = false
 
-    // indoor averaging: one "bucket" per second of usable readings, each a direction estimate
-    private class Bucket(val x: Double, val y: Double, val w: Double, val b: Double, val dip: Double, val good: Boolean, val spot: Int)
-    private val buckets = ArrayDeque<Bucket>()
-    private var accX = 0.0
-    private var accY = 0.0
-    private var accW = 0.0
-    private var accB = 0.0
-    private var accDip = 0.0
-    private var accN = 0
-    private var accAllGood = true
-    private var bucketStart = 0L
-    private var avgSpots = 0
-    // simple step detector: a new "spot" only counts after the user has really walked
+    // automatic indoor fine-tuning & multi-spot averaging
+    private val tuner = CompassTuner()
+    private var prevGameHeading = Double.NaN
+    private var prevGameAt = 0L
+    private var turnRateDegPerSec = 0.0
+    // motion/step detector: easier zero-permission spot detection for slow flat walking & small rooms
     private var steps = 0
     private var lastStepAt = 0L
     private var accelHigh = false
-    // averaging progress, for the "room average" bar
-    private var avgCountP = 0.0
-    private var avgSpotP = 0.0
-    private var avgErrP = 0.0
-    private var avgStdErr = Double.NaN
+    private var moveStartAt = 0L
+    private var lastSpotB = Double.NaN
+    private var lastSpotDip = Double.NaN
+    private var gpsFastMode = false
+    private var lastLocProvider = ""
     private var goodSince = 0L
     private var fairSince = 0L
     private var lastGoodAt = 0L
@@ -194,6 +189,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var shadowBodyBar: LinearLayout
     private lateinit var shadowSunBtn: TextView
     private lateinit var shadowMoonBtn: TextView
+    private lateinit var skyTuneBtn: TextView
     private lateinit var locBadge: TextView
     private lateinit var calibCard: LinearLayout
     private lateinit var calibToggleTv: TextView
@@ -400,6 +396,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         root.addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
 
+        // One-tap Sky Auto-Tune button (shown in Sun/Moon mode when body is visible & gyro available)
+        skyTuneBtn = TextView(this).apply {
+            textSize = 14.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = GradientDrawable().apply {
+                setColor(GREEN_SOFT); setStroke(dp(1), GREEN); cornerRadius = dp(12).toFloat()
+            }
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener { lockFromSkyBody() }
+        }
+        root.addView(skyTuneBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
         // Expandable Calibration & Interference Helper
         calibCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -578,22 +587,71 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun updateLocationBadge() {
+        val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
+        val bearingErr = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
+            Reliability.bearingUncertaintyDeg(lat, lon, locAcc) else 0.0
+        val errSuffix = if (bearingErr >= 2.0) " · ±${bearingErr.toInt()}°" else ""
         val text = when {
             lat.isNaN() -> t("📍 Choose City / Enable GPS", "📍 اختر مدينة / فعّل GPS")
-            locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") + if (locLabel.isNotBlank()) " · $locLabel" else ""
+            locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") +
+                (if (locLabel.isNotBlank()) " · $locLabel" else "") + errSuffix
+            nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) ->
+                t("⚠ Tap for Live GPS (near Kaaba: ", "⚠ اضغط لتفعيل GPS المباشر (قريب من الكعبة: ") + locLabel + ")"
             locSource == QiblaStore.SOURCE_CITY -> t("🏙️ Saved City: ", "🏙️ مدينة محفوظة: ") + locLabel
             locSource == QiblaStore.SOURCE_SAHL_ADHAN -> t("🕌 Sahl Adhan: ", "🕌 سهل للأذان: ") + locLabel
             locSource == QiblaStore.SOURCE_MANUAL -> t("📍 Manual: ", "📍 يدوي: ") + locLabel
             else -> t("📍 Saved: ", "📍 محفوظ: ") + locLabel
         }
         val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN()
+        val warnNear = nearKaaba && (!isLive || bearingErr >= 5.0)
         locBadge.text = text
-        locBadge.setTextColor(if (isLive) GREEN else GOLD)
+        locBadge.setTextColor(when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD })
         locBadge.background = GradientDrawable().apply {
-            setColor(if (isLive) GREEN_SOFT else GOLD_SOFT)
-            setStroke(dp(1), if (isLive) GREEN else GOLD)
+            setColor(when { warnNear -> ORANGE_SOFT; isLive -> GREEN_SOFT; else -> GOLD_SOFT })
+            setStroke(dp(1), when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD })
             cornerRadius = dp(14).toFloat()
         }
+    }
+
+    /**
+     * One-tap Sky Auto-Tune: when the user points the top of the phone toward the real Sun or Moon
+     * in Shadow Mode, the body's true azimuth locks the gyroscope offset directly without magnetism.
+     */
+    private fun lockFromSkyBody() {
+        val now = SystemClock.elapsedRealtime()
+        val gh = gameHeading
+        if (lat.isNaN() || gameSensor == null || gh == null || !Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS)) {
+            Toast.makeText(
+                this,
+                t("Hold the phone flat to lock from the sky", "أمسك الهاتف بشكل مستوٍ للمعايرة من السماء"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val nowMs = System.currentTimeMillis()
+        val (az, alt) = if (shadowUseMoon) Astro.moon(nowMs, lat, lon) else Astro.sun(nowMs, lat, lon)
+        if (alt <= 0.0) {
+            Toast.makeText(
+                this,
+                t("Selected body is below the horizon", "الجرم المختار تحت الأفق حاليًا"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        offset = Astro.norm180(az - gh)
+        src = Src.SKY
+        anchorAt = now
+        skyAnchorAt = now
+        skyBodyIsMoon = shadowUseMoon
+        smX = Double.NaN
+        if (vibOn) pulse(60)
+        setShadowMode(false)
+        val bodyName = if (shadowUseMoon) t("Moon", "القمر") else t("Sun", "الشمس")
+        Toast.makeText(
+            this,
+            t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     // ---------------------------------------------------------------- Offline City Picker & Saved Places
@@ -1016,11 +1074,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     /** Forget the current direction (e.g. after changing the method) and find it again. */
     private fun resetFix() {
-        offset = null; src = Src.NONE; buckets.clear(); goodSince = 0L; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
-        anchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L
-        accX = 0.0; accY = 0.0; accW = 0.0; accB = 0.0; accDip = 0.0; accN = 0
-        accAllGood = true; bucketStart = 0L; steps = 0; accelHigh = false
-        avgCountP = 0.0; avgSpotP = 0.0; avgErrP = 0.0; avgStdErr = Double.NaN; avgSpots = 0
+        offset = null; src = Src.NONE; goodSince = 0L; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
+        anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L
+        prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
+        steps = 0; lastStepAt = 0L; accelHigh = false; moveStartAt = 0L
+        lastSpotB = Double.NaN; lastSpotDip = Double.NaN
+        tuner.reset()
+    }
+
+    /** Expire an aged gyro hold without discarding room-average spots being collected. */
+    private fun expireHold() {
+        offset = null; src = Src.NONE; anchorAt = 0L; skyAnchorAt = 0L
+        goodSince = 0L; fairSince = 0L; smX = Double.NaN
     }
 
     private fun pulse(ms: Long) {
@@ -1121,11 +1186,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return
         }
         try { lm.removeUpdates(this) } catch (_: SecurityException) {}
+        val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
+        gpsFastMode = nearKaaba
+        val gpsInterval = if (nearKaaba) 1000L else 2000L
         for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
             if (prov == LocationManager.GPS_PROVIDER && !fine) continue
             try {
                 lm.getLastKnownLocation(prov)?.let { onLocationChanged(it) }
-                lm.requestLocationUpdates(prov, 2000L, 0f, this)
+                lm.requestLocationUpdates(prov, if (prov == LocationManager.GPS_PROVIDER) gpsInterval else 2000L, 0f, this)
             } catch (_: SecurityException) {
             } catch (_: IllegalArgumentException) {
             }
@@ -1151,13 +1219,24 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         val now = SystemClock.elapsedRealtime()
         val at = l.elapsedRealtimeNanos / 1_000_000L
+        val prevAge = if (locAt == 0L) Long.MAX_VALUE else now - locAt
         if (!Reliability.coordinates(l.latitude, l.longitude) || !l.hasAccuracy() ||
-            !Reliability.acceptLocation(now - at, l.accuracy, if (locAt == 0L) Long.MAX_VALUE else now - locAt, locAcc)) return
+            !Reliability.acceptLocation(now - at, l.accuracy, prevAge, locAcc)) return
+
+        // Near Masjid al-Haram, prefer fresh GPS fixes over coarser Network fixes.
+        val nearKaaba = Reliability.isNearKaaba(l.latitude, l.longitude)
+        if (nearKaaba && l.provider != LocationManager.GPS_PROVIDER &&
+            lastLocProvider == LocationManager.GPS_PROVIDER && prevAge < 30_000L && locAcc > 0f && l.accuracy > locAcc) {
+            return
+        }
+
         val source = if (l.provider == LocationManager.GPS_PROVIDER) "GPS" else t("Network", "الشبكة")
         if (lat.isFinite() && (abs(lat - l.latitude) > 0.01 || abs(lon - l.longitude) > 0.01)) resetFix()
         locAt = at
+        lastLocProvider = l.provider ?: ""
         setLocation(l.latitude, l.longitude, if (l.hasAltitude()) l.altitude else 0.0,
             l.accuracy, "$source ±${l.accuracy.toInt()} ${t("m", "م")}", QiblaStore.SOURCE_GPS)
+        if (nearKaaba && !gpsFastMode && resumed) startLocation()
     }
 
     @Deprecated("Deprecated in Java")
@@ -1216,7 +1295,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 SensorManager.getRotationMatrixFromVector(rmGame, ev.values)
                 up[0] = rmGame[6]; up[1] = rmGame[7]; up[2] = rmGame[8]; haveUp = true
                 if (gameAt != 0L && now - gameAt > Reliability.SENSOR_MAX_AGE_MS) resetFix()
-                gameHeading = headingOf(rmGame); gameAt = now
+                val gh = headingOf(rmGame)
+                if (gh != null && prevGameHeading.isFinite() && prevGameAt > 0L && now > prevGameAt) {
+                    val dtSec = (now - prevGameAt) / 1000.0
+                    if (dtSec in 0.005..0.5) {
+                        val instRate = abs(Astro.norm180(gh - prevGameHeading)) / dtSec
+                        turnRateDegPerSec = turnRateDegPerSec + 0.3 * (instRate - turnRateDegPerSec)
+                    }
+                }
+                if (gh != null) { prevGameHeading = gh; prevGameAt = now }
+                gameHeading = gh; gameAt = now
                 fuse(now)
             }
             Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR -> {
@@ -1238,8 +1326,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             Sensor.TYPE_LINEAR_ACCELERATION -> {
                 val ax = ev.values[0]; val ay = ev.values[1]; val az = ev.values[2]
                 val m = sqrt((ax * ax + ay * ay + az * az).toDouble())
-                if (!accelHigh && m > 1.6 && now - lastStepAt > 350) { steps++; lastStepAt = now; accelHigh = true }
-                else if (m < 0.8) accelHigh = false
+                // Tuned for slow, flat-handed indoor walking (0.95 m/s² vs old 1.6 m/s²).
+                if (!accelHigh && m > 0.95 && now - lastStepAt > 320) {
+                    steps++; lastStepAt = now; accelHigh = true; moveStartAt = 0L
+                    if (bStrength.isFinite() && bDip.isFinite()) { lastSpotB = bStrength; lastSpotDip = bDip }
+                } else if (m < 0.45) {
+                    accelHigh = false
+                    moveStartAt = 0L
+                } else if (m > 0.50) {
+                    // Smooth arm/body glide in a small hotel room accompanied by a field shift.
+                    if (moveStartAt == 0L) moveStartAt = now
+                    val fieldShifted = bStrength.isFinite() && bDip.isFinite() &&
+                        (lastSpotB.isNaN() || abs(bStrength - lastSpotB) > 1.8 || abs(bDip - lastSpotDip) > 2.5)
+                    if (now - moveStartAt >= 350L && fieldShifted && now - lastStepAt > 900L) {
+                        steps++; lastStepAt = now; moveStartAt = 0L
+                        lastSpotB = bStrength; lastSpotDip = bDip
+                    }
+                }
             }
             Sensor.TYPE_MAGNETIC_FIELD -> {
                 magAccuracy = ev.accuracy
@@ -1283,8 +1386,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         rotAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
 
     private fun fuse(now: Long) {
+        if (src == Src.SKY) {
+            if (Reliability.fresh(now, skyAnchorAt, Reliability.SKY_HOLD_MAX_AGE_MS)) {
+                anchorAt = now
+                return
+            } else {
+                expireHold()
+            }
+        }
         val g = geo ?: return
-        if (offset != null && !Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) resetFix()
+        if (offset != null && !Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) expireHold()
         val gh = gameHeading
         val mh = magHeading
         quality = evalQuality()
@@ -1293,15 +1404,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val d = Astro.norm180(Reliability.trueHeading(mh, g.declination.toDouble()) - gh)
         val dt = if (lastFuse == 0L) 0.02 else min(0.5, (now - lastFuse) / 1000.0)
         lastFuse = now
-        val follow = 1.0 - exp(-dt / 1.5)
+        val stillness = CompassTuner.stillnessWeight(turnRateDegPerSec)
+        val follow = (1.0 - exp(-dt / 1.5)) * stillness
 
         val usableSingle = quality == Q.FAIR || (quality == Q.GOOD && method == "average")
         if (quality == Q.GOOD && calibrated() && method != "average") {
             if (goodSince == 0L) goodSince = now
             fairSince = 0L
             val o = offset
+            val tuned = tuner.lastResult
             if (o == null || src != Src.GOOD) {
-                if (now - goodSince > 300) { offset = d; src = Src.GOOD }
+                if (now - goodSince > 300) {
+                    // Cross-check against ready multi-spot consensus to avoid snapping to a single distorted spot.
+                    offset = if (tuned.ready && tuned.offsetDeg != null && abs(Astro.norm180(d - tuned.offsetDeg)) > 6.0) {
+                        Astro.norm180(tuned.offsetDeg + 0.35 * Astro.norm180(d - tuned.offsetDeg))
+                    } else d
+                    src = Src.GOOD
+                }
             } else {
                 offset = Astro.norm180(o + follow * Astro.norm180(d - o))
             }
@@ -1319,58 +1438,41 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             } else if (!usableSingle) fairSince = 0L
         }
         if (quality == Q.GOOD && calibrated() || src == Src.FAIR && usableSingle && calibrated()) anchorAt = now
-        collectForAverage(d, now)
+        collectForAverage(d, gh, now)
     }
 
-    private fun collectForAverage(d: Double, now: Long) {
+    private fun collectForAverage(d: Double, gh: Double, now: Long) {
         val fe = fieldError()
-        if (fe != null && (quality == Q.GOOD || quality == Q.FAIR) && calibrated()) {
-            val (se, de) = fe
-            val w = 1.0 / ((se / 0.07) * (se / 0.07) + (de / 4.0) * (de / 4.0) + 0.2)
-            accX += w * cos(Math.toRadians(d)); accY += w * sin(Math.toRadians(d)); accW += w
-            accB += bStrength; accDip += bDip; accN++
-            if (quality != Q.GOOD) accAllGood = false
-        }
-        if (bucketStart == 0L) bucketStart = now
-        if (now - bucketStart < 600) return
-        bucketStart = now
-        val newBucket = accN >= 3 && accW > 0
-        if (accN >= 3 && accW > 0) {
-            val r = sqrt(accX * accX + accY * accY)
-            val bAvg = accB / accN; val dAvg = accDip / accN
-            val spot = if (linSensor != null) steps else 0
-            if (r > 0) buckets.addLast(Bucket(accX / r, accY / r, accW / accN, bAvg, dAvg, accAllGood, spot))
-            while (buckets.size > 40) buckets.removeFirst()
-        }
-        accX = 0.0; accY = 0.0; accW = 0.0; accB = 0.0; accDip = 0.0; accN = 0; accAllGood = true
-        if (!newBucket) return
-        if (method == "strict" || src == Src.GOOD || buckets.isEmpty()) return
-        class SpotEst(val x: Double, val y: Double, val w: Double)
-        val perSpot = buckets.groupBy { it.spot }.values.map { g ->
-            var gx = 0.0; var gy = 0.0; var gw = 0.0
-            for (b in g) { gx += b.w * b.x; gy += b.w * b.y; gw += b.w }
-            val r = sqrt(gx * gx + gy * gy).coerceAtLeast(1e-9)
-            SpotEst(gx / r, gy / r, gw / g.size)
-        }
-        var sx = 0.0; var sy = 0.0; var sw = 0.0
-        for (e in perSpot) { sx += e.w * e.x; sy += e.w * e.y; sw += e.w }
-        val n = perSpot.size
-        val rbar = (sqrt(sx * sx + sy * sy) / sw).coerceIn(1e-9, 1.0)
-        val spread = Math.toDegrees(sqrt(-2.0 * kotlin.math.ln(rbar)))
-        val stdErr = if (n >= 2) spread / sqrt(n.toDouble()) else Double.NaN
-        avgSpots = n
-        avgStdErr = stdErr
-        avgCountP = 1.0
-        avgSpotP = min(1.0, n / 3.0)
-        avgErrP = if (stdErr.isNaN()) 0.0 else if (stdErr <= 2.5) 1.0 else 2.5 / stdErr
-        if (n >= 3 && stdErr < 2.5) {
+        val spot = if (linSensor != null) steps else 0
+        val committed = tuner.addSample(
+            dDeg = d,
+            gameHeadingDeg = gh,
+            se = fe?.first ?: Double.NaN,
+            de = fe?.second ?: Double.NaN,
+            bStrength = bStrength,
+            bDip = bDip,
+            turnRateDegPerSec = turnRateDegPerSec,
+            calibrated = calibrated() && fe != null,
+            allowSoftDisturbed = method != "strict",
+            spot = spot,
+            nowMs = now
+        )
+        if (!committed) return
+        if (method == "strict" || src == Src.GOOD || src == Src.SKY || tuner.isEmpty()) return
+        val res = tuner.lastResult
+        val tunedOffset = res.offsetDeg ?: return
+        if (res.ready) {
             anchorAt = now
-            offset = Astro.norm180(Math.toDegrees(atan2(sy, sx)))
+            offset = tunedOffset
             src = Src.AVG
+        } else if (res.progressiveAvailable) {
+            anchorAt = now
+            offset = tunedOffset
+            if (src == Src.NONE) src = Src.FAIR
         }
     }
 
-    private fun spotsSeen(): Int = buckets.map { it.spot }.distinct().size
+    private fun spotsSeen(): Int = tuner.spotsSeen()
 
     private fun hasValidLocation(now: Long): Boolean {
         if (!Reliability.coordinates(lat, lon)) return false
@@ -1385,10 +1487,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val now = SystemClock.elapsedRealtime()
         quality = evalQuality()
         if (!hasValidLocation(now) || !Reliability.directionDefined(lat, lon, locAcc)) return null
-        if ((geo?.horizontalStrength ?: 0f) < 5000f) return null
-        if (!Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) return null
         val o = offset
         val gh = gameHeading
+        if (src == Src.SKY && gameSensor != null) {
+            return if (gh != null && o != null &&
+                Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
+                Reliability.fresh(now, skyAnchorAt, Reliability.SKY_HOLD_MAX_AGE_MS)
+            ) Astro.norm360(gh + o) else null
+        }
+        if ((geo?.horizontalStrength ?: 0f) < 5000f) return null
+        if (!Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) return null
         if (gameSensor != null) return if (gh != null && magHeading != null && o != null &&
             Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
             Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) Astro.norm360(gh + o) else null
@@ -1442,27 +1550,29 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     private fun renderAverageBar() {
         val relevant = !shadowMode && method != "strict" && magSensor != null && gameSensor != null &&
-            (src != Src.GOOD || method == "average")
+            src != Src.SKY && (src != Src.GOOD || method == "average")
         avgMeter.visibility = if (relevant) View.VISIBLE else View.GONE
         avgTv.visibility = avgMeter.visibility
         if (!relevant) return
+        val res = tuner.lastResult
         val n = spotsSeen()
-        val p = if (n < 3) min(1.0, n / 3.0) * 0.8 else min(1.0, 0.8 + 0.2 * avgErrP)
-        val done = src == Src.AVG
+        val p = res.progressFraction
+        val done = src == Src.AVG || res.ready
         avgMeter.fraction = if (done) 1f else p.toFloat()
         avgMeter.barColor = if (done) GREEN else ORANGE
         avgMeter.invalidate()
         val pct = ((if (done) 1.0 else p) * 100).toInt()
         avgTv.setTextColor(if (done) GREEN else MUTED)
+        val spreadTxt = if (res.spreadDeg.isFinite()) " · ±${f1(res.spreadDeg)}°" else ""
         avgTv.text = when {
-            done -> t("✓ Room average ready — from $n motion groups; agreement does not prove accuracy",
-                      "✓ متوسط الغرفة جاهز — من $n مجموعات حركة؛ الاتفاق لا يثبت الدقة")
-            buckets.isEmpty() && quality == Q.BAD -> t("Room average: paused — too much interference right here. Move a little.",
-                                                     "متوسط الغرفة: متوقف — التشويش قوي هنا. تحرّك قليلًا.")
-            n < 3 -> t("Room average $pct% — take 1 step to another spot ($n of 3 spots)",
-                       "متوسط الغرفة $pct٪ — امشِ خطوة إلى مكان آخر ($n من 3 أماكن)")
-            else -> t("Room average $pct% — readings still differ, try 1 more spot",
-                      "متوسط الغرفة $pct٪ — القراءات ما زالت مختلفة، جرّب مكانًا آخر")
+            done -> t("✓ Auto-tuned room average ($n spots$spreadTxt); shared building bias may remain",
+                      "✓ تم ضبط متوسط الغرفة تلقائيًا ($n أماكن$spreadTxt)؛ قد يبقى انحياز مشترك بالمبنى")
+            tuner.isEmpty() && quality == Q.BAD -> t("Room average: waiting — very strong interference right here. Move slowly.",
+                                                     "متوسط الغرفة: بانتظار قراءة — التشويش قوي جدًا هنا. تحرّك ببطء.")
+            n < CompassTuner.TARGET_SPOTS -> t("Room average $pct% — move slowly to another spot ($n of ${CompassTuner.TARGET_SPOTS} spots)",
+                       "متوسط الغرفة $pct٪ — تحرّك ببطء إلى مكان آخر ($n من ${CompassTuner.TARGET_SPOTS} أماكن)")
+            else -> t("Room average $pct% — refining ($n spots$spreadTxt), try 1 more spot",
+                      "متوسط الغرفة $pct٪ — جارٍ التحسين ($n أماكن$spreadTxt)، جرّب مكانًا آخر")
         }
     }
 
@@ -1519,6 +1629,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 },
                 GOLD, GOLD_SOFT
             )
+            val canLock = gameSensor != null && gameHeading != null &&
+                Reliability.fresh(SystemClock.elapsedRealtime(), gameAt, Reliability.SENSOR_MAX_AGE_MS)
+            skyTuneBtn.visibility = if (canLock) View.VISIBLE else View.GONE
+            if (canLock) {
+                skyTuneBtn.text = if (shadowUseMoon) {
+                    t("🎯 Lock & fine-tune compass from Moon", "🎯 معايرة البوصلة من القمر")
+                } else {
+                    t("🎯 Lock & fine-tune compass from Sun", "🎯 معايرة البوصلة من الشمس")
+                }
+            }
         } else {
             val altBody = if (shadowUseMoon) t("Sun", "الشمس") else t("Moon", "القمر")
             setStatus(
@@ -1526,6 +1646,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                   "$bodyName تحت الأفق حاليًا (الارتفاع ${f1(bodyAlt)}°). جرّب التبديل إلى $altBody أو وضع البوصلة."),
                 ORANGE, ORANGE_SOFT
             )
+            skyTuneBtn.visibility = View.GONE
         }
 
         calibCard.visibility = View.GONE
@@ -1544,7 +1665,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             turnTv.text = t("Finding your location…", "جارٍ تحديد موقعك…")
             setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
                         "شغّل الموقع (GPS) أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
-            meterTv.text = ""; infoTv.text = ""; calibCard.visibility = View.GONE
+            meterTv.text = ""; infoTv.text = ""; calibCard.visibility = View.GONE; skyTuneBtn.visibility = View.GONE
             return
         }
         val q = Astro.qibla(lat, lon)
@@ -1580,6 +1701,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
 
         qView.shadowMode = false
+        skyTuneBtn.visibility = View.GONE
 
         // field meter
         val fe = fieldError()
@@ -1597,13 +1719,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                            else t("Magnetic field check: measuring…", "فحص المجال المغناطيسي: جارٍ القياس…")
         }
         meter.invalidate()
-        val showMeter = detailed || quality != Q.GOOD || src != Src.GOOD
+        val showMeter = src != Src.SKY && (detailed || quality != Q.GOOD || src != Src.GOOD)
         meter.visibility = if (showMeter) View.VISIBLE else View.GONE
         meterTv.visibility = meter.visibility
         renderAverageBar()
 
         // Calibration helper card
-        val needCalib = magSensor != null && (quality == Q.BAD || !calibrated())
+        val tunedRes = tuner.lastResult
+        val needCalib = src != Src.SKY && magSensor != null && (quality == Q.BAD || !calibrated() || tunedRes.yawBiasDetected)
         calibCard.visibility = if (needCalib) View.VISIBLE else View.GONE
         if (needCalib && calibExpanded) {
             val expectedUt = (g?.fieldStrength ?: 0f) / 1000.0
@@ -1682,8 +1805,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             if (smX.isNaN()) { smX = c; smY = s } else { smX += 0.35 * (c - smX); smY += 0.35 * (s - smY) }
             val h = Astro.norm360(Math.toDegrees(atan2(smY, smX)))
             val diff = Astro.norm180(q - h)
-            val holding = quality != Q.GOOD || !calibrated()
-            val trustworthy = !holding && src != Src.AVG && src != Src.FAIR
+            val isSky = src == Src.SKY
+            val holding = !isSky && (quality != Q.GOOD || !calibrated())
+            val trustworthy = isSky || (!holding && src != Src.AVG && src != Src.FAIR)
             val ok = abs(diff) <= 3.0 && trustworthy
             qView.qiblaRel = diff.toFloat()
             matDial.qiblaRel = diff.toFloat()
@@ -1711,25 +1835,45 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
             val approx = src == Src.FAIR && gameSensor != null
             val spots = spotsSeen()
+            val nearKaaba = Reliability.isNearKaaba(lat, lon)
+            val gpsErrDeg = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
+                Reliability.bearingUncertaintyDeg(lat, lon, locAcc) else 0.0
+            val gpsNote = if (gpsErrDeg >= 2.0) t(" (GPS uncertainty ±${gpsErrDeg.toInt()}° near Kaaba)",
+                " (دقة GPS ±${gpsErrDeg.toInt()}° قرب الكعبة)") else ""
+            val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
+                " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
             when {
+                isSky -> {
+                    val remSec = max(0L, (Reliability.SKY_HOLD_MAX_AGE_MS - (now - skyAnchorAt)) / 1000L)
+                    val bodyName = if (skyBodyIsMoon) t("Moon", "القمر") else t("Sun", "الشمس")
+                    setStatus(
+                        t("🎯 Fine-tuned from $bodyName — gyro-locked (${remSec}s left, magnet ignored)$gpsNote",
+                          "🎯 تمت المعايرة من $bodyName — مثبّت بالجيروسكوب (متبقي ${remSec} ث، تجاهل المغناطيس)$gpsNote"),
+                        GREEN, GREEN_SOFT
+                    )
+                }
                 quality == Q.UNKNOWN -> setStatus(t("Recent reference only — field checks unavailable; direction may drift.",
-                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه."), ORANGE, ORANGE_SOFT)
+                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote, ORANGE, ORANGE_SOFT)
                 !calibrated() -> setStatus(t("Holding the last good direction. Wave the phone in a figure‑8 to recalibrate the compass.",
-                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة."), ORANGE, ORANGE_SOFT)
+                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote, ORANGE, ORANGE_SOFT)
                 quality == Q.BAD -> {
                     val mins = (now - lastGoodAt) / 60000
                     setStatus(t("Interference here — the compass is being ignored. The gyroscope is holding a recent direction (may drift).",
                                 "يوجد تشويش هنا — تم تجاهل البوصلة، والجيروسكوب يحتفظ باتجاه حديث قد ينحرف.") +
-                        if (lastGoodAt == 0L || mins >= 2) t(" Step to a clean spot (green bar) to refresh.", " انتقل إلى مكان نظيف (شريط أخضر) للتحديث.") else "",
+                        (if (lastGoodAt == 0L || mins >= 2) t(" Step to a clean spot (green bar) to refresh.", " انتقل إلى مكان نظيف (شريط أخضر) للتحديث.") else "") +
+                        gpsNote + yawNote,
                         ORANGE, ORANGE_SOFT)
                 }
-                approx -> setStatus(t("Approximate. Walk slowly around the room with the phone flat — readings from motion groups are averaged (shared bias may remain) (${min(spots, 5)} of 5 spots).",
-                                      "تقريبي. امشِ ببطء في الغرفة والهاتف مستوٍ — يتم دمج القراءات وقد يبقى انحياز مشترك (${min(spots, 5)} من 5 أماكن)."), ORANGE, ORANGE_SOFT)
-                src == Src.AVG -> setStatus(t("Approximate — averaged from $avgSpots readings around this room",
-                                              "تقريبي — متوسط $avgSpots قراءة من أماكن مختلفة في هذه الغرفة"), ORANGE, ORANGE_SOFT)
+                approx -> setStatus(t("Approximate. Move slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
+                                      "تقريبي. تحرّك ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote, ORANGE, ORANGE_SOFT)
+                src == Src.AVG -> {
+                    val spreadTxt = if (tunedRes.spreadDeg.isFinite()) " (±${f1(tunedRes.spreadDeg)}°)" else ""
+                    setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote",
+                                "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote"), ORANGE, ORANGE_SOFT)
+                }
                 quality == Q.FAIR -> setStatus(t("Estimate — using a recent reference (small disturbance here now).",
-                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن)."), ORANGE, ORANGE_SOFT)
-                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن"), GREEN, GREEN_SOFT)
+                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote, ORANGE, ORANGE_SOFT)
+                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن") + gpsNote + yawNote, GREEN, GREEN_SOFT)
             }
         }
     }

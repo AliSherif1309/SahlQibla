@@ -109,4 +109,19 @@ class ReliabilityTest {
         assertEquals(180.0, Astro.shadowAzimuth(0.0), 1e-9)
         assertEquals(90.0, Astro.shadowAzimuth(270.0), 1e-9)
     }
+
+    @Test fun nearKaabaBearingUncertaintyReflectsGpsAccuracy() {
+        // ~400m north of Kaaba
+        val nearLat = Astro.KAABA_LAT + 0.0036
+        val nearLon = Astro.KAABA_LON
+        assertTrue(Reliability.isNearKaaba(nearLat, nearLon))
+        val err10m = Reliability.bearingUncertaintyDeg(nearLat, nearLon, 10f)
+        val err40m = Reliability.bearingUncertaintyDeg(nearLat, nearLon, 40f)
+        assertTrue("10m at ~400m should be ~1.4°, got $err10m", err10m in 1.0..2.0)
+        assertTrue("40m at ~400m should be ~5.7°, got $err40m", err40m in 5.0..6.5)
+
+        // Far from Kaaba (Riyadh ~800 km): 50m GPS error is negligible (< 0.01°)
+        assertFalse(Reliability.isNearKaaba(24.7136, 46.6753))
+        assertTrue(Reliability.bearingUncertaintyDeg(24.7136, 46.6753, 50f) < 0.01)
+    }
 }
