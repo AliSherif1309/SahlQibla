@@ -7,6 +7,7 @@ object Reliability {
     const val LOCATION_MAX_AGE_MS = 10 * 60_000L
     const val SENSOR_MAX_AGE_MS = 1500L
     const val HOLD_MAX_AGE_MS = 30_000L
+    const val SKY_HOLD_MAX_AGE_MS = 120_000L
 
     /** East declination is positive: true azimuth = magnetic azimuth + declination. */
     fun trueHeading(magnetic: Double, declination: Double) = Astro.norm360(magnetic + declination)
@@ -42,5 +43,20 @@ object Reliability {
         val distance = Astro.distanceKm(lat, lon) * 1000
         val singularDistance = min(distance, PI * 6_371_008.8 - distance)
         return singularDistance > max(20.0, accuracyM.coerceAtLeast(0f) * 10.0)
+    }
+
+    /** Angular bearing uncertainty (degrees) caused by horizontal location error at this distance. */
+    fun bearingUncertaintyDeg(lat: Double, lon: Double, accuracyM: Float): Double {
+        if (!coordinates(lat, lon) || !accuracyM.isFinite() || accuracyM <= 0f) return 0.0
+        val distanceM = Astro.distanceKm(lat, lon) * 1000.0
+        if (!distanceM.isFinite() || distanceM <= 0.0) return 180.0
+        return Math.toDegrees(asin((accuracyM / distanceM).coerceIn(0.0, 1.0)))
+    }
+
+    /** True when close enough to the Kaaba that coarse/city location causes large bearing errors. */
+    fun isNearKaaba(lat: Double, lon: Double, radiusKm: Double = 5.0): Boolean {
+        if (!coordinates(lat, lon)) return false
+        val d = Astro.distanceKm(lat, lon)
+        return d.isFinite() && d < radiusKm
     }
 }
