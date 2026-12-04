@@ -202,6 +202,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var method = "smart"        // smart | strict | average
     private var detailed = false        // simple | detailed view
     private var resumed = false
+    private var deviceTrimDeg = 0.0
+    private var deviceTrimSource = ""
+    private var deviceTrimAt = 0L
+    private val rmRaw = FloatArray(9)
+    private var rawMagHeading: Double? = null
+    private var rawMagAt = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -268,6 +274,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         ttsOn = prefs.getBoolean("tts", false)
         method = prefs.getString("method", "smart") ?: "smart"
         detailed = prefs.getString("view", "simple") == "detailed"
+        loadDeviceTrim()
         if (ttsOn) initTts()
 
         val root = LinearLayout(this).apply {
@@ -632,9 +639,36 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun loadDeviceTrim() {
+        val raw = if (prefs.contains("device_trim_bits")) {
+            Double.fromBits(prefs.getLong("device_trim_bits", 0L))
+        } else 0.0
+        deviceTrimDeg = if (raw.isFinite()) raw.coerceIn(-Reliability.MAX_DEVICE_TRIM_DEG, Reliability.MAX_DEVICE_TRIM_DEG) else 0.0
+        deviceTrimSource = prefs.getString("device_trim_source", "") ?: ""
+        deviceTrimAt = prefs.getLong("device_trim_at", 0L)
+    }
+
+    private fun saveDeviceTrim(trimDeg: Double, source: String) {
+        val clamped = if (trimDeg.isFinite()) trimDeg.coerceIn(-Reliability.MAX_DEVICE_TRIM_DEG, Reliability.MAX_DEVICE_TRIM_DEG) else 0.0
+        val clean = if (abs(clamped) < 0.05) 0.0 else clamped
+        val nowMs = if (clean == 0.0) 0L else System.currentTimeMillis()
+        deviceTrimDeg = clean
+        deviceTrimSource = if (clean == 0.0) "" else source
+        deviceTrimAt = nowMs
+        prefs.edit()
+            .putLong("device_trim_bits", clean.toBits())
+            .putString("device_trim_source", deviceTrimSource)
+            .putLong("device_trim_at", nowMs)
+            .apply()
+        resetFix()
+        buildSettings()
+    }
+
     /**
-     * One-tap Sky Auto-Tune: when the user points the top of the phone toward the real Sun or Moon
-     * in Shadow Mode, the body's true azimuth locks the gyroscope offset directly without magnetism.
+     * One-tap Sky Auto-Tune & Device Compass Calibration:
+     * Pointing the top of the phone toward the real Sun or Moon in Shadow Mode anchors the gyro
+     * for 2 minutes AND measures the exact magnetic compass azimuth bias so it can optionally be
+     * saved as a persistent Device Compass Trim (when outdoors in a clean/fair field).
      */
     private fun lockFromSkyBody() {
         val now = SystemClock.elapsedRealtime()
@@ -657,20 +691,82 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             ).show()
             return
         }
-        offset = Astro.norm180(az - gh)
-        src = Src.SKY
-        anchorAt = now
-        skyAnchorAt = now
-        skyBodyIsMoon = shadowUseMoon
-        smX = Double.NaN
-        if (vibOn) pulse(60)
-        setShadowMode(false)
+
         val bodyName = if (shadowUseMoon) t("Moon", "القمر") else t("Sun", "الشمس")
-        Toast.makeText(
-            this,
-            t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
-            Toast.LENGTH_SHORT
-        ).show()
+        val mh = magHeading
+        val g = geo
+        val qNow = evalQuality()
+        val rawTrue = if (mh != null && g != null && Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) {
+            Reliability.trueHeading(mh, g.declination.toDouble())
+        } else null
+        val measuredTrim = if (rawTrue != null) Reliability.computeDeviceTrim(az, rawTrue) else null
+        val canSaveTrim = measuredTrim != null && calibrated() && (qNow == Q.GOOD || qNow == Q.FAIR)
+
+        fun applySessionLock() {
+            offset = Astro.norm180(az - gh)
+            src = Src.SKY
+            anchorAt = now
+            skyAnchorAt = now
+            skyBodyIsMoon = shadowUseMoon
+            smX = Double.NaN
+            if (vibOn) pulse(60)
+            setShadowMode(false)
+        }
+
+        if (rawTrue == null) {
+            applySessionLock()
+            Toast.makeText(
+                this,
+                t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val rawDelta = Astro.norm180(az - rawTrue)
+        val dirWord = if (rawDelta >= 0) t("left", "يسارًا") else t("right", "يمينًا")
+        val signTxt = (if (rawDelta >= 0) "+" else "") + f1(rawDelta) + "°"
+        val fieldDesc = when (qNow) {
+            Q.GOOD -> t("Clean magnetic field (safe to save)", "مجال مغناطيسي نظيف (آمن للحفظ)")
+            Q.FAIR -> t("Fair magnetic field (safe to save)", "مجال مغناطيسي مقبول (آمن للحفظ)")
+            else -> t("Indoor magnetic interference — session lock only (step outside to save permanently)",
+                      "تشويش مغناطيسي داخلي — تثبيت مؤقت فقط (اخرج لمكان مفتوح للحفظ الدائم)")
+        }
+        val msg = if (abs(rawDelta) > Reliability.MAX_DEVICE_TRIM_DEG) {
+            t("Measured offset: $signTxt (too large > ±20° to save; check for nearby metal/magnets).\n\nField: $fieldDesc",
+              "الانحراف المقاس: $signTxt (كبير جدًا > ±20° للحفظ؛ تحقق من المعادن/المغناطيس القريب).\n\nالمجال: $fieldDesc")
+        } else {
+            t("Your compass pointed ${f1(abs(rawDelta))}° $dirWord of the $bodyName (trim: $signTxt).\n\nField: $fieldDesc",
+              "أشارت بوصلتك ${f1(abs(rawDelta))}° $dirWord عن $bodyName (التصحيح: $signTxt).\n\nالمجال: $fieldDesc")
+        }
+
+        val dlg = ArabicDialogBuilder(this)
+            .setTitle(t("Sky Calibration ($bodyName)", "المعايرة من $bodyName"))
+            .setMessage(msg)
+            .setPositiveButton(t("Lock 2 min (this session)", "تثبيت دقيقتين (هذه الجلسة)")) { _, _ ->
+                applySessionLock()
+                Toast.makeText(
+                    this,
+                    t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton(t("Cancel", "إلغاء"), null)
+
+        val trimVal = measuredTrim
+        if (canSaveTrim && trimVal != null) {
+            val trimSign = (if (trimVal >= 0) "+" else "") + f1(trimVal) + "°"
+            dlg.setNeutralButton(t("Save Device Trim ($trimSign)", "حفظ تصحيح الجهاز ($trimSign)")) { _, _ ->
+                saveDeviceTrim(trimVal, if (shadowUseMoon) "Moon" else "Sun")
+                applySessionLock()
+                Toast.makeText(
+                    this,
+                    t("Saved Device Trim $trimSign for all locations", "تم حفظ تصحيح الجهاز $trimSign لجميع المواقع"),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        dlg.show()
     }
 
     // ---------------------------------------------------------------- Offline City Picker & Saved Places
@@ -1373,6 +1469,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 val b = sqrt(bx * bx + by * by + bz * bz)
                 if (b < 1.0) { fieldAt = 0L; return }
                 fieldAt = now
+                if (SensorManager.getRotationMatrix(rmRaw, null, up, ev.values)) {
+                    rawMagHeading = headingOf(rmRaw)
+                    rawMagAt = now
+                }
                 val vUp = bx * up[0] + by * up[1] + bz * up[2]
                 val dip = Math.toDegrees(asin((-vUp / b).coerceIn(-1.0, 1.0)))
                 latestStrength = b; latestDip = dip
@@ -1422,7 +1522,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         quality = evalQuality()
         if (gh == null || mh == null || !Reliability.fresh(now, magAt, 100L) ||
             !Reliability.fresh(now, gameAt, 100L)) return
-        val d = Astro.norm180(Reliability.trueHeading(mh, g.declination.toDouble()) - gh)
+        val trueH = Reliability.applyDeviceTrim(Reliability.trueHeading(mh, g.declination.toDouble()), deviceTrimDeg)
+        val d = Astro.norm180(trueH - gh)
         val dt = if (lastFuse == 0L) 0.02 else min(0.5, (now - lastFuse) / 1000.0)
         lastFuse = now
         val stillness = CompassTuner.stillnessWeight(turnRateDegPerSec)
@@ -1527,7 +1628,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (method == "average") return null
         val mh = magHeading ?: return null
         val g = geo ?: return null
-        return if (calibrated() && (quality == Q.GOOD || quality == Q.FAIR && method != "strict")) Reliability.trueHeading(mh, g.declination.toDouble()) else null
+        return if (calibrated() && (quality == Q.GOOD || quality == Q.FAIR && method != "strict")) {
+            Reliability.applyDeviceTrim(Reliability.trueHeading(mh, g.declination.toDouble()), deviceTrimDeg)
+        } else null
     }
 
     // ---------------------------------------------------------------- render
@@ -1708,14 +1811,31 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val km = String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt())
         val decTxt = (if (dec >= 0) "+" else "") + f1(dec) + "°"
         val qTxt = if (q.isFinite()) f1(q) + "°" else "—"
+        val trimLineEn = if (deviceTrimDeg != 0.0) {
+            val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+            "\nDevice trim: $s ($deviceTrimSource)"
+        } else ""
+        val trimLineAr = if (deviceTrimDeg != 0.0) {
+            val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+            "\nتصحيح الجهاز: $s ($deviceTrimSource)"
+        } else ""
+        val mhNow = magHeading
+        val rmNow = rawMagHeading
+        val fusedVsRaw = if (mhNow != null && rmNow != null &&
+            Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS) &&
+            Reliability.fresh(now, rawMagAt, Reliability.SENSOR_MAX_AGE_MS)) {
+            abs(Astro.norm180(mhNow - rmNow))
+        } else Double.NaN
+        val rawLineEn = if (fusedVsRaw.isFinite()) "\nFused vs raw mag diff: ${f1(fusedVsRaw)}°" else ""
+        val rawLineAr = if (fusedVsRaw.isFinite()) "\nفرق المدمج عن المغناطيسي الخام: ${f1(fusedVsRaw)}°" else ""
         infoTv.text = t(
             "Qibla: $qTxt from true north · $km km to the Kaaba\n" +
             "Location: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
-            "True-north correction (Android model): $decTxt — model age depends on OS\n" +
+            "True-north correction (Android model): $decTxt — model age depends on OS" + trimLineEn + rawLineEn + "\n" +
             "The small sun and moon on the ring show their real sky positions — a quick check.",
             "القبلة: $qTxt من الشمال الحقيقي · $km كم إلى الكعبة\n" +
             "الموقع: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
-            "تصحيح الشمال الحقيقي: $decTxt — عمر النموذج يعتمد على النظام\n" +
+            "تصحيح الشمال الحقيقي: $decTxt — عمر النموذج يعتمد على النظام" + trimLineAr + rawLineAr + "\n" +
             "الشمس والقمر الصغيران على الحلقة يُظهران مواقعهما الحقيقية في السماء — للتحقق السريع."
         )
 
@@ -1878,13 +1998,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 " (دقة GPS ±${gpsErrDeg.toInt()}° قرب الكعبة)") else ""
             val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
+            val trimNote = if (!isSky && deviceTrimDeg != 0.0) {
+                val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+                t(" · Trim $s", " · تصحيح $s")
+            } else ""
             when {
                 kaabaTestMode -> {
                     val distM = (Astro.distanceKm(lat, lon) * 1000.0).toInt()
                     val errDeg = gpsErrDeg.toInt()
                     setStatus(
-                        t("🧪 Kaaba test mode — ~${distM} m from Kaaba · bearing may vary by ±${errDeg}°$yawNote",
-                          "🧪 وضع اختبار الكعبة — على بُعد ~${distM} م من الكعبة · قد يختلف الاتجاه ±${errDeg}°$yawNote"),
+                        t("🧪 Kaaba test mode — ~${distM} m from Kaaba · bearing may vary by ±${errDeg}°$yawNote$trimNote",
+                          "🧪 وضع اختبار الكعبة — على بُعد ~${distM} م من الكعبة · قد يختلف الاتجاه ±${errDeg}°$yawNote$trimNote"),
                         ORANGE, ORANGE_SOFT
                     )
                 }
@@ -1898,27 +2022,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     )
                 }
                 quality == Q.UNKNOWN -> setStatus(t("Recent reference only — field checks unavailable; direction may drift.",
-                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote, ORANGE, ORANGE_SOFT)
+                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote + trimNote, ORANGE, ORANGE_SOFT)
                 !calibrated() -> setStatus(t("Holding the last good direction. Wave the phone in a figure‑8 to recalibrate the compass.",
-                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote, ORANGE, ORANGE_SOFT)
+                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote + trimNote, ORANGE, ORANGE_SOFT)
                 quality == Q.BAD -> {
                     val mins = (now - lastGoodAt) / 60000
                     setStatus(t("Interference here — the compass is being ignored. The gyroscope is holding a recent direction (may drift).",
                                 "يوجد تشويش هنا — تم تجاهل البوصلة، والجيروسكوب يحتفظ باتجاه حديث قد ينحرف.") +
                         (if (lastGoodAt == 0L || mins >= 2) t(" Step to a clean spot (green bar) to refresh.", " انتقل إلى مكان نظيف (شريط أخضر) للتحديث.") else "") +
-                        gpsNote + yawNote,
+                        gpsNote + yawNote + trimNote,
                         ORANGE, ORANGE_SOFT)
                 }
                 approx -> setStatus(t("Approximate. Move slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
-                                      "تقريبي. تحرّك ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote, ORANGE, ORANGE_SOFT)
+                                      "تقريبي. تحرّك ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
                 src == Src.AVG -> {
                     val spreadTxt = if (tunedRes.spreadDeg.isFinite()) " (±${f1(tunedRes.spreadDeg)}°)" else ""
-                    setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote",
-                                "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote"), ORANGE, ORANGE_SOFT)
+                    setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote$trimNote",
+                                "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote$trimNote"), ORANGE, ORANGE_SOFT)
                 }
                 quality == Q.FAIR -> setStatus(t("Estimate — using a recent reference (small disturbance here now).",
-                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote, ORANGE, ORANGE_SOFT)
-                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن") + gpsNote + yawNote, GREEN, GREEN_SOFT)
+                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
+                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن") + gpsNote + yawNote + trimNote, GREEN, GREEN_SOFT)
             }
         }
     }
