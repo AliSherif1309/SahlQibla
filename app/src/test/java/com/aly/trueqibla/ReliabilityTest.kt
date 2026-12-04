@@ -124,4 +124,24 @@ class ReliabilityTest {
         assertFalse(Reliability.isNearKaaba(24.7136, 46.6753))
         assertTrue(Reliability.bearingUncertaintyDeg(24.7136, 46.6753, 50f) < 0.01)
     }
+
+    @Test fun kaabaTestModeAllowedOnlyNearKaabaWhenSuppressed() {
+        // ~320m north of Kaaba with 100m network accuracy -> suppressed normally, test mode allowed
+        val nearLat = Astro.KAABA_LAT + 0.0029
+        val nearLon = Astro.KAABA_LON
+        assertFalse(Reliability.directionDefined(nearLat, nearLon, 100f))
+        assertTrue(Reliability.canTestAtKaaba(nearLat, nearLon, 100f))
+
+        // Same spot with tight 10m GPS -> direction already defined, no test override needed
+        assertTrue(Reliability.directionDefined(nearLat, nearLon, 10f))
+        assertFalse(Reliability.canTestAtKaaba(nearLat, nearLon, 10f))
+
+        // Exact Kaaba point (qibla is NaN) -> never allowed
+        assertFalse(Reliability.canTestAtKaaba(Astro.KAABA_LAT, Astro.KAABA_LON, 100f))
+
+        // Antipode, pole, or outside 1.5 km -> never allowed
+        assertFalse(Reliability.canTestAtKaaba(-Astro.KAABA_LAT, Astro.KAABA_LON - 180, 100f))
+        assertFalse(Reliability.canTestAtKaaba(89.95, 0.0, 100f))
+        assertFalse(Reliability.canTestAtKaaba(24.7136, 46.6753, 3000f))
+    }
 }

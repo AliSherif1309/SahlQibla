@@ -157,6 +157,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     // shadow mode (magnet-free Sun/Moon)
     private var shadowMode = false
     private var shadowUseMoon = false
+    private var kaabaTestMode = false
 
     // calibration helper
     private var calibExpanded = false
@@ -190,6 +191,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var shadowSunBtn: TextView
     private lateinit var shadowMoonBtn: TextView
     private lateinit var skyTuneBtn: TextView
+    private lateinit var kaabaTestBtn: TextView
     private lateinit var locBadge: TextView
     private lateinit var calibCard: LinearLayout
     private lateinit var calibToggleTv: TextView
@@ -409,6 +411,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         root.addView(skyTuneBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
+        // Kaaba-only test toggle (shown only when physically at/near the Kaaba and directionDefined() suppresses the arrow)
+        kaabaTestBtn = TextView(this).apply {
+            textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(12).toFloat()
+            }
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                kaabaTestMode = !kaabaTestMode
+                smX = Double.NaN
+                render()
+            }
+        }
+        root.addView(kaabaTestBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
         // Expandable Calibration & Interference Helper
         calibCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -590,7 +609,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
         val bearingErr = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
             Reliability.bearingUncertaintyDeg(lat, lon, locAcc) else 0.0
-        val errSuffix = if (bearingErr >= 2.0) " · ±${bearingErr.toInt()}°" else ""
+        val errSuffix = if (bearingErr >= 2.0) " · \u2066±${bearingErr.toInt()}°\u2069" else ""
         val text = when {
             lat.isNaN() -> t("📍 Choose City / Enable GPS", "📍 اختر مدينة / فعّل GPS")
             locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") +
@@ -1079,6 +1098,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
         steps = 0; lastStepAt = 0L; accelHigh = false; moveStartAt = 0L
         lastSpotB = Double.NaN; lastSpotDip = Double.NaN
+        kaabaTestMode = false
         tuner.reset()
     }
 
@@ -1152,6 +1172,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     override fun onPause() {
         super.onPause()
         resumed = false
+        kaabaTestMode = false
         updates.onPause()
         sm.unregisterListener(this)
         try { lm.removeUpdates(this) } catch (_: Exception) {}
@@ -1486,7 +1507,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun currentHeading(): Double? {
         val now = SystemClock.elapsedRealtime()
         quality = evalQuality()
-        if (!hasValidLocation(now) || !Reliability.directionDefined(lat, lon, locAcc)) return null
+        if (!hasValidLocation(now)) return null
+        val canTest = Reliability.canTestAtKaaba(lat, lon, locAcc)
+        if (!canTest) kaabaTestMode = false
+        if (!Reliability.directionDefined(lat, lon, locAcc) && !(kaabaTestMode && canTest)) return null
         val o = offset
         val gh = gameHeading
         if (src == Src.SKY && gameSensor != null) {
@@ -1665,7 +1689,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             turnTv.text = t("Finding your location…", "جارٍ تحديد موقعك…")
             setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
                         "شغّل الموقع (GPS) أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
-            meterTv.text = ""; infoTv.text = ""; calibCard.visibility = View.GONE; skyTuneBtn.visibility = View.GONE
+            meterTv.text = ""; infoTv.text = ""; calibCard.visibility = View.GONE; skyTuneBtn.visibility = View.GONE; kaabaTestBtn.visibility = View.GONE
             return
         }
         val q = Astro.qibla(lat, lon)
@@ -1696,12 +1720,24 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         )
 
         if (shadowMode && q.isFinite()) {
+            kaabaTestBtn.visibility = View.GONE
             renderShadowMode(q, nowMs)
             return
         }
 
         qView.shadowMode = false
         skyTuneBtn.visibility = View.GONE
+
+        val showKaabaTest = hasValidLocation(now) && Reliability.canTestAtKaaba(lat, lon, locAcc)
+        if (!showKaabaTest) kaabaTestMode = false
+        kaabaTestBtn.visibility = if (showKaabaTest) View.VISIBLE else View.GONE
+        if (showKaabaTest) {
+            kaabaTestBtn.text = if (kaabaTestMode) {
+                t("✕ Exit Kaaba test mode", "✕ إيقاف وضع اختبار الكعبة")
+            } else {
+                t("🧪 Test arrow here (at Kaaba)", "🧪 اختبار السهم هنا (عند الكعبة)")
+            }
+        }
 
         // field meter
         val fe = fieldError()
@@ -1807,7 +1843,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val diff = Astro.norm180(q - h)
             val isSky = src == Src.SKY
             val holding = !isSky && (quality != Q.GOOD || !calibrated())
-            val trustworthy = isSky || (!holding && src != Src.AVG && src != Src.FAIR)
+            val trustworthy = !kaabaTestMode && (isSky || (!holding && src != Src.AVG && src != Src.FAIR))
             val ok = abs(diff) <= 3.0 && trustworthy
             qView.qiblaRel = diff.toFloat()
             matDial.qiblaRel = diff.toFloat()
@@ -1843,6 +1879,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
             when {
+                kaabaTestMode -> {
+                    val distM = (Astro.distanceKm(lat, lon) * 1000.0).toInt()
+                    val errDeg = gpsErrDeg.toInt()
+                    setStatus(
+                        t("🧪 Kaaba test mode — ~${distM} m from Kaaba · bearing may vary by ±${errDeg}°$yawNote",
+                          "🧪 وضع اختبار الكعبة — على بُعد ~${distM} م من الكعبة · قد يختلف الاتجاه ±${errDeg}°$yawNote"),
+                        ORANGE, ORANGE_SOFT
+                    )
+                }
                 isSky -> {
                     val remSec = max(0L, (Reliability.SKY_HOLD_MAX_AGE_MS - (now - skyAnchorAt)) / 1000L)
                     val bodyName = if (skyBodyIsMoon) t("Moon", "القمر") else t("Sun", "الشمس")
