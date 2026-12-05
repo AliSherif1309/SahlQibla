@@ -639,18 +639,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun trimSourceLabel(source: String): String = when (source) {
+        "Sun" -> t("Sun", "الشمس")
+        "Moon" -> t("Moon", "القمر")
+        else -> source
+    }
+
     private fun loadDeviceTrim() {
         val raw = if (prefs.contains("device_trim_bits")) {
             Double.fromBits(prefs.getLong("device_trim_bits", 0L))
         } else 0.0
-        deviceTrimDeg = if (raw.isFinite()) raw.coerceIn(-Reliability.MAX_DEVICE_TRIM_DEG, Reliability.MAX_DEVICE_TRIM_DEG) else 0.0
-        deviceTrimSource = prefs.getString("device_trim_source", "") ?: ""
-        deviceTrimAt = prefs.getLong("device_trim_at", 0L)
+        deviceTrimDeg = Reliability.normalizeDeviceTrim(raw)
+        deviceTrimSource = if (deviceTrimDeg == 0.0) "" else (prefs.getString("device_trim_source", "") ?: "")
+        deviceTrimAt = if (deviceTrimDeg == 0.0) 0L else prefs.getLong("device_trim_at", 0L)
     }
 
     private fun saveDeviceTrim(trimDeg: Double, source: String) {
-        val clamped = if (trimDeg.isFinite()) trimDeg.coerceIn(-Reliability.MAX_DEVICE_TRIM_DEG, Reliability.MAX_DEVICE_TRIM_DEG) else 0.0
-        val clean = if (abs(clamped) < 0.05) 0.0 else clamped
+        val clean = Reliability.normalizeDeviceTrim(trimDeg)
         val nowMs = if (clean == 0.0) 0L else System.currentTimeMillis()
         deviceTrimDeg = clean
         deviceTrimSource = if (clean == 0.0) "" else source
@@ -1090,6 +1095,84 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         ), method) { k ->
             method = k; prefs.edit().putString("method", k).apply(); resetFix(); buildSettings()
         }
+
+        settingsView.addView(sectionTitle(t("DEVICE COMPASS TRIM", "تصحيح بوصلة الجهاز")))
+        val trimActive = deviceTrimDeg != 0.0
+        val trimCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(if (trimActive) GOLD_SOFT else Color.TRANSPARENT)
+                setStroke(dp(1), if (trimActive) GOLD else RING)
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        val trimInfoTv = TextView(this).apply {
+            textSize = 14f
+            setTextColor(INK)
+            setLineSpacing(0f, 1.15f)
+            text = if (trimActive) {
+                val signTxt = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+                val srcLabel = trimSourceLabel(deviceTrimSource).ifBlank { t("Manual", "يدوي") }
+                val dateLine = if (deviceTrimAt > 0L) "\n" + t("Saved: ", "تاريخ الحفظ: ") + fmtEvent(deviceTrimAt) else ""
+                t("Active: $signTxt ($srcLabel)$dateLine\nApplied to all locations and compass modes. Keep only if calibrated outdoors away from metal and magnetic cases.",
+                  "مُفعّل: $signTxt ($srcLabel)$dateLine\nيُطبّق على جميع المواقع وأوضاع البوصلة. احتفظ به فقط إذا تمت المعايرة في الخارج بعيدًا عن المعادن والأغطية المغناطيسية.")
+            } else {
+                t("Off (0.0°)\nNo permanent hardware offset saved. You can calibrate outdoors using Sun & Moon mode if your phone compass has a consistent bias.",
+                  "متوقف (0.0°)\nلا يوجد تصحيح دائم محفوظ للجهاز. يمكنك المعايرة في الخارج عبر وضع الشمس والقمر إذا كانت بوصلة هاتفك بها انحياز ثابت.")
+            }
+        }
+        trimCard.addView(trimInfoTv)
+
+        val trimActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        if (trimActive) {
+            trimActions.addView(TextView(this).apply {
+                text = t("Reset to 0°", "إعادة التعيين إلى 0°")
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(RED)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(RED_SOFT)
+                    setStroke(dp(1), RED)
+                    cornerRadius = dp(10).toFloat()
+                }
+                isClickable = true
+                setOnClickListener {
+                    saveDeviceTrim(0.0, "")
+                    Toast.makeText(
+                        this@MainActivity,
+                        t("Device compass trim reset to 0°", "تمت إعادة تعيين تصحيح بوصلة الجهاز إلى 0°"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        }
+        trimActions.addView(TextView(this).apply {
+            text = if (trimActive) t("Recalibrate (Sun/Moon)", "إعادة المعايرة (الشمس/القمر)")
+                   else t("Calibrate from Sun/Moon", "المعايرة من الشمس/القمر")
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(GREEN)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = GradientDrawable().apply {
+                setColor(GREEN_SOFT)
+                setStroke(dp(1), GREEN)
+                cornerRadius = dp(10).toFloat()
+            }
+            isClickable = true
+            setOnClickListener {
+                showSettings(false)
+                setShadowMode(true)
+            }
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        trimCard.addView(trimActions)
+        settingsView.addView(trimCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
 
         choiceGroup(t("LANGUAGE", "اللغة"), listOf(
             Triple("en", "English", null), Triple("ar", "العربية", null)
@@ -1813,11 +1896,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val qTxt = if (q.isFinite()) f1(q) + "°" else "—"
         val trimLineEn = if (deviceTrimDeg != 0.0) {
             val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
-            "\nDevice trim: $s ($deviceTrimSource)"
+            "\nDevice trim: $s (${trimSourceLabel(deviceTrimSource)})"
         } else ""
         val trimLineAr = if (deviceTrimDeg != 0.0) {
             val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
-            "\nتصحيح الجهاز: $s ($deviceTrimSource)"
+            "\nتصحيح الجهاز: $s (${trimSourceLabel(deviceTrimSource)})"
         } else ""
         val mhNow = magHeading
         val rmNow = rawMagHeading
