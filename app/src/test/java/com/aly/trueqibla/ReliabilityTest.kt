@@ -156,5 +156,15 @@ class ReliabilityTest {
         assertEquals(-7.0, Reliability.computeDeviceTrim(355.0, 2.0)!!, 1e-9)
         assertNull(Reliability.computeDeviceTrim(100.0, 75.0))
         assertNull(Reliability.computeDeviceTrim(Double.NaN, 10.0))
+
+        assertEquals(-7.8, Reliability.normalizeDeviceTrim(-7.8), 1e-9)
+        assertEquals(5.2, Reliability.normalizeDeviceTrim(5.2), 1e-9)
+        assertEquals(20.0, Reliability.normalizeDeviceTrim(35.0), 1e-9)
+        assertEquals(-20.0, Reliability.normalizeDeviceTrim(-25.0), 1e-9)
+        assertEquals(0.0, Reliability.normalizeDeviceTrim(0.04), 1e-9)
+        assertEquals(0.0, Reliability.normalizeDeviceTrim(-0.04), 1e-9)
+        assertEquals(0.0, Reliability.normalizeDeviceTrim(0.0), 1e-9)
+        assertEquals(0.0, Reliability.normalizeDeviceTrim(Double.NaN), 1e-9)
+        assertEquals(0.0, Reliability.normalizeDeviceTrim(Double.POSITIVE_INFINITY), 1e-9)
     }
 }

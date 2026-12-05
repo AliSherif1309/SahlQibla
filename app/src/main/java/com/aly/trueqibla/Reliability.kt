@@ -21,6 +21,16 @@ object Reliability {
     }
 
     /**
+     * Normalizes a persisted or measured device trim by clamping to ±MAX_DEVICE_TRIM_DEG
+     * and snapping non-finite or near-zero (< 0.05°) values to 0.0.
+     */
+    fun normalizeDeviceTrim(trimDeg: Double): Double {
+        if (!trimDeg.isFinite()) return 0.0
+        val clamped = trimDeg.coerceIn(-MAX_DEVICE_TRIM_DEG, MAX_DEVICE_TRIM_DEG)
+        return if (abs(clamped) < 0.05) 0.0 else clamped
+    }
+
+    /**
      * Computes signed device trim (= referenceAzimuth - rawTrueHeading) when within ±MAX_DEVICE_TRIM_DEG.
      * Returns null if inputs are non-finite or the discrepancy exceeds ±MAX_DEVICE_TRIM_DEG.
      */
