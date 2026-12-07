@@ -27,10 +27,20 @@ object Updater {
     private fun ar(c: Context) = c.resources.configuration.locales[0].language == "ar"
     fun tr(c: Context, en: String, arText: String) = if (ar(c)) arText else en
 
-    private fun json(url: String) = JSONObject((URL(url).openConnection() as HttpURLConnection).run {
-        connectTimeout = 8000; readTimeout = 8000; setRequestProperty("Accept", "application/vnd.github+json")
-        inputStream.bufferedReader().readText()
-    })
+    private fun json(url: String): JSONObject {
+        val con = URL(url).openConnection() as HttpURLConnection
+        return try {
+            con.connectTimeout = 8000
+            con.readTimeout = 8000
+            con.setRequestProperty("Accept", "application/vnd.github+json")
+            val code = con.responseCode
+            if (code !in 200..299) throw java.io.IOException("HTTP $code")
+            val body = con.inputStream.bufferedReader().use { it.readText() }
+            JSONObject(body)
+        } finally {
+            con.disconnect()
+        }
+    }
 
     /** Blocking — call off the main thread. Returns a release only if it is newer (version code from update.json). */
     fun fetchNewer(): Release? = try {

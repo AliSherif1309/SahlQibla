@@ -20,6 +20,7 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -42,11 +43,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.aly.trueqibla.CompassLockEngine.FieldQuality as Q
 import com.aly.typography.ArabicDialogBuilder
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -70,8 +75,6 @@ import kotlin.math.sqrt
  *     for at most 30 seconds.
  */
 class MainActivity : Activity(), SensorEventListener, LocationListener {
-
-    private enum class Q { UNKNOWN, GOOD, FAIR, BAD }
 
     private lateinit var sm: SensorManager
     private lateinit var lm: LocationManager
@@ -101,10 +104,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var locAcc = -1f
     private var locLabel = ""
     private var locSource = QiblaStore.SOURCE_LAST_KNOWN
+    private var restoredGpsSnapshot = false
+    private var locationCancelSignal: CancellationSignal? = null
     private var geo: GeomagneticField? = null
     private var lastStoreLat = Double.NaN
     private var lastStoreLon = Double.NaN
+    private var lastStoreAcc = Float.NaN
     private var lastStoreSource = ""
+    private var lastStoreAt = 0L
 
     // sensors
     private val rmGame = FloatArray(9)
@@ -117,12 +124,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var skyMagHeading: Double? = null
     private var magAt = 0L
     private var magAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
-    private var bStrength = Double.NaN      // µT, smoothed
-    private var bDip = Double.NaN           // degrees (+ = downward), smoothed
-    private var latestStrength = Double.NaN
-    private var latestDip = Double.NaN
+    private var bStrength = Double.NaN      // µT, median-filtered
+    private var bDip = Double.NaN           // degrees (+ = downward), median-filtered
 
     // fusion
+    private val lockEngine = CompassLockEngine()
     private var offset: Double? = null      // true heading − gyro heading
     private enum class Src { NONE, FAIR, AVG, GOOD, SKY }   // where the current direction came from
     private var src = Src.NONE
@@ -130,7 +136,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var skyAnchorAt = 0L
     private var skyBodyIsMoon = false
 
-    // automatic indoor fine-tuning & multi-spot averaging
+    // opt-in indoor room averaging
     private val tuner = CompassTuner()
     private val stepGate = StepEnergyGate()
     private var prevGameHeading = Double.NaN
@@ -138,7 +144,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var turnRateDegPerSec = 0.0
     private var gpsFastMode = false
     private var lastLocProvider = ""
-    private var goodSince = 0L
     private var fairSince = 0L
     private var lastGoodAt = 0L
     private var lastFuse = 0L
@@ -200,7 +205,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // settings
     private val prefs by lazy { getSharedPreferences("qibla", MODE_PRIVATE) }
-    private var method = "smart"        // smart | strict | average
+    private var method = "direct"        // direct | strict
+    private var roomAverageEnabled = QiblaStore.DEFAULT_ROOM_AVERAGE_ENABLED
     private var detailed = false        // simple | detailed view
     private var resumed = false
     private var deviceTrimDeg = 0.0
@@ -210,11 +216,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var rawMagHeading: Double? = null
     private var rawMagAt = 0L
 
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
             render()
             handler.postDelayed(this, 60)
+        }
+    }
+
+    private fun runIo(task: () -> Unit) {
+        try {
+            ioExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
         }
     }
 
@@ -264,7 +278,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         gameSensor = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         rotSensor = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
             ?: sm.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
-        if (rotSensor == null) accelSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (rotSensor == null) {
+            accelSensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY)
+                ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        }
         magSensor = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
         linSensor = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         vibrator = if (Build.VERSION.SDK_INT >= 31)
@@ -273,7 +290,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         vibOn = prefs.getBoolean("vib", true)
         ttsOn = prefs.getBoolean("tts", false)
-        method = prefs.getString("method", "smart") ?: "smart"
+        method = if (prefs.getString("method", "direct") == "strict") "strict" else "direct"
+        roomAverageEnabled = QiblaStore.isRoomAverageEnabled(this)
         detailed = prefs.getString("view", "simple") == "detailed"
         loadDeviceTrim()
         if (ttsOn) initTts()
@@ -543,19 +561,33 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         if (savedInstanceState?.getBoolean("settingsOpen", false) == true) showSettings(true)
 
-        // Restore saved city/last known position immediately, or fall back to SahlAdhan Union location
+        // Restore saved city/last known position immediately, or fall back to SahlAdhan Union location off the UI thread
         val snap = QiblaStore.load(this)
         if (snap != null) {
             val lbl = snap.locationLabel.ifBlank { t("last known position", "آخر موقع معروف") }
-            setLocation(snap.lat, snap.lon, 0.0, -1f, lbl, snap.locationSource)
+            restoredGpsSnapshot = snap.locationSource == QiblaStore.SOURCE_GPS
+            lastStoreLat = snap.lat
+            lastStoreLon = snap.lon
+            lastStoreSource = snap.locationSource
+            lastStoreAt = SystemClock.elapsedRealtime()
+            setLocation(snap.lat, snap.lon, 0.0, -1f, lbl, snap.locationSource, persist = false)
         } else {
-            val adhanLoc = Cities.querySahlAdhanLocation(this)
-            if (adhanLoc != null) {
+            querySahlAdhanLocationAsync()
+        }
+        updateLocationBadge()
+    }
+
+    private fun querySahlAdhanLocationAsync() {
+        val appCtx = applicationContext
+        runIo {
+            val adhanLoc = Cities.querySahlAdhanLocation(appCtx) ?: return@runIo
+            handler.post {
+                if (isFinishing || isDestroyed || !lat.isNaN()) return@post
                 val lbl = adhanLoc.third.ifBlank { t("Sahl Adhan", "سهل للأذان") }
+                restoredGpsSnapshot = false
                 setLocation(adhanLoc.first, adhanLoc.second, 0.0, -1f, lbl, QiblaStore.SOURCE_SAHL_ADHAN)
             }
         }
-        updateLocationBadge()
     }
 
     private fun applyScrollableWindowInsets(container: View, scrollable: ScrollView) {
@@ -671,8 +703,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             (distM < Reliability.KAABA_CLOSE_RADIUS_M || bearingErr >= 2.0)
         val errSuffix = if (showErr) " · \u2066${formatUncertaintyDeg(bearingErr)}\u2069" else ""
         val isSahlAdhan = !lat.isNaN() && locSource == QiblaStore.SOURCE_SAHL_ADHAN && !nearKaaba
+        val isUpdatingGps = locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot
         val text = when {
             lat.isNaN() -> t("📍 Choose City / Enable GPS", "📍 اختر مدينة / فعّل GPS")
+            isUpdatingGps -> t("📍 Updating location…", "📍 جاري تحديث الموقع…") +
+                (if (locLabel.isNotBlank()) " · $locLabel" else "")
             locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") +
                 (if (locLabel.isNotBlank()) " · $locLabel" else "") + errSuffix
             nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) ->
@@ -682,7 +717,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             locSource == QiblaStore.SOURCE_MANUAL -> t("📍 Manual: ", "📍 يدوي: ") + locLabel
             else -> t("📍 Saved: ", "📍 محفوظ: ") + locLabel
         }
-        val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN()
+        val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN() && !isUpdatingGps
         val warnNear = nearKaaba && (!isLive || bearingErr >= 5.0)
         val badgeColor = when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD }
         locBadge.text = text
@@ -861,6 +896,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             isClickable = true
             setOnClickListener {
+                restoredGpsSnapshot = false
                 locSource = QiblaStore.SOURCE_GPS
                 locAt = 0L
                 permissionAsked = false
@@ -870,26 +906,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
-        // Optional SahlAdhan Union location
-        val adhanLoc = Cities.querySahlAdhanLocation(this)
-        if (adhanLoc != null) {
-            val adhanName = adhanLoc.third.ifBlank { "${f5(adhanLoc.first)}, ${f5(adhanLoc.second)}" }
-            box.addView(TextView(this).apply {
-                text = t("Use Sahl Adhan ($adhanName)", "استخدام موقع سهل للأذان ($adhanName)")
-                textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD)
-                setPadding(dp(12), dp(9), dp(12), dp(9))
-                setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GOLD, sizeDp = 18)
-                background = GradientDrawable().apply {
-                    setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(10).toFloat()
-                }
-                isClickable = true
-                setOnClickListener {
-                    resetFix()
-                    setLocation(adhanLoc.first, adhanLoc.second, 0.0, -1f, adhanName, QiblaStore.SOURCE_SAHL_ADHAN)
-                    dialog.dismiss()
-                }
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        // Optional SahlAdhan Union location (queried off the UI thread)
+        val adhanSlot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
         }
+        box.addView(adhanSlot, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // Manual coordinates button
         box.addView(TextView(this).apply {
@@ -943,6 +965,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         textSize = 13.5f; setTextColor(INK)
                         isClickable = true
                         setOnClickListener {
+                            restoredGpsSnapshot = false
                             resetFix()
                             setLocation(p.lat, p.lon, 0.0, -1f, p.name, QiblaStore.SOURCE_CITY)
                             dialog.dismiss()
@@ -978,23 +1001,32 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val resultsScroll = ScrollView(this).apply { addView(resultsCol) }
         box.addView(resultsScroll, LinearLayout.LayoutParams(MATCH_PARENT, dp(220)))
 
+        var searchGen = 0
         fun populateCities(q: String) {
-            resultsCol.removeAllViews()
-            val matches = Cities.search(this, q, 40)
-            for (c in matches) {
-                val label = if (ar) "${c.ar} — ${c.countryAr}" else "${c.en}, ${c.countryEn}"
-                val shortName = if (ar) c.ar else c.en
-                resultsCol.addView(TextView(this).apply {
-                    text = label
-                    textSize = 14f; setTextColor(INK)
-                    setPadding(dp(10), dp(9), dp(10), dp(9))
-                    isClickable = true
-                    setOnClickListener {
-                        resetFix()
-                        setLocation(c.lat, c.lon, 0.0, -1f, shortName, QiblaStore.SOURCE_CITY)
-                        dialog.dismiss()
+            val gen = ++searchGen
+            val appCtx = applicationContext
+            runIo {
+                val matches = Cities.search(appCtx, q, 40)
+                handler.post {
+                    if (isFinishing || isDestroyed || gen != searchGen) return@post
+                    resultsCol.removeAllViews()
+                    for (c in matches) {
+                        val label = if (ar) "${c.ar} — ${c.countryAr}" else "${c.en}, ${c.countryEn}"
+                        val shortName = if (ar) c.ar else c.en
+                        resultsCol.addView(TextView(this@MainActivity).apply {
+                            text = label
+                            textSize = 14f; setTextColor(INK)
+                            setPadding(dp(10), dp(9), dp(10), dp(9))
+                            isClickable = true
+                            setOnClickListener {
+                                restoredGpsSnapshot = false
+                                resetFix()
+                                setLocation(c.lat, c.lon, 0.0, -1f, shortName, QiblaStore.SOURCE_CITY)
+                                dialog.dismiss()
+                            }
+                        })
                     }
-                })
+                }
             }
         }
         populateCities("")
@@ -1012,6 +1044,33 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             .setNegativeButton(t("Close", "إغلاق"), null)
             .create()
         dialog.show()
+
+        val appCtx = applicationContext
+        runIo {
+            val adhanLoc = Cities.querySahlAdhanLocation(appCtx) ?: return@runIo
+            handler.post {
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@post
+                val adhanName = adhanLoc.third.ifBlank { "${f5(adhanLoc.first)}, ${f5(adhanLoc.second)}" }
+                adhanSlot.removeAllViews()
+                adhanSlot.addView(TextView(this@MainActivity).apply {
+                    text = t("Use Sahl Adhan ($adhanName)", "استخدام موقع سهل للأذان ($adhanName)")
+                    textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD)
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GOLD, sizeDp = 18)
+                    background = GradientDrawable().apply {
+                        setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(10).toFloat()
+                    }
+                    isClickable = true
+                    setOnClickListener {
+                        restoredGpsSnapshot = false
+                        resetFix()
+                        setLocation(adhanLoc.first, adhanLoc.second, 0.0, -1f, adhanName, QiblaStore.SOURCE_SAHL_ADHAN)
+                        dialog.dismiss()
+                    }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+                adhanSlot.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun openManualCoordsDialog() {
@@ -1046,6 +1105,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 val lo = lonEt.text.toString().trim().toDoubleOrNull()
                 if (la != null && lo != null && Reliability.coordinates(la, lo)) {
                     val nm = nameEt.text.toString().trim().ifBlank { "${f5(la)}, ${f5(lo)}" }
+                    restoredGpsSnapshot = false
                     resetFix()
                     setLocation(la, lo, 0.0, -1f, nm, QiblaStore.SOURCE_MANUAL)
                 } else {
@@ -1151,17 +1211,39 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         settingsView.addView(updateButton)
 
         choiceGroup(t("METHOD", "طريقة التحديد"), listOf(
-            Triple("smart", t("Smart (recommended)", "ذكي (موصى به)"),
-                t("Uses a clean reading when there is one; indoors it averages readings around the room. Shows a quick approximate arrow while it works.",
-                  "يستخدم القراءة النظيفة إن وُجدت، وفي الداخل يدمج القراءات من أنحاء الغرفة. يعرض سهمًا تقريبيًا سريعًا أثناء العمل.")),
+            Triple("direct", t("Direct clean-field lock (recommended)", "قفل مباشر للمجال النظيف (موصى به)"),
+                t("Locks directly to clean Earth-field readings. Shows a quick approximate arrow in fair fields while finding a clean spot.",
+                  "يقفل مباشرة على القراءات النظيفة لمجال الأرض. يعرض سهمًا تقريبيًا سريعًا في المجالات المقبولة أثناء البحث عن مكان نظيف.")),
             Triple("strict", t("Strict", "صارم"),
-                t("Requires passing field checks. Every phone compass still has uncertainty.",
-                  "يتطلب اجتياز فحوص المجال. تبقى بوصلة الهاتف عرضة للخطأ.")),
-            Triple("average", t("Room average", "متوسط الغرفة"),
-                t("Combines several readings. Shared magnetic bias can remain; results are approximate.",
-                  "يدمج عدة قراءات. قد يبقى انحياز مغناطيسي مشترك؛ النتيجة تقريبية."))
+                t("Requires passing clean-field checks before showing the arrow. Every phone compass still has uncertainty.",
+                  "يتطلب اجتياز فحوص المجال النظيف قبل إظهار السهم. تبقى بوصلة الهاتف عرضة للخطأ."))
         ), method) { k ->
             method = k; prefs.edit().putString("method", k).apply(); resetFix(); buildSettings()
+        }
+
+        choiceGroup(t("ROOM AVERAGING (EXPERIMENTAL)", "متوسط الغرفة (تجريبي)"), listOf(
+            Triple("off", t("Off (recommended)", "متوقف (موصى به)"),
+                t("Direct clean-field lock or Sun/Moon calibration is more accurate. Saves battery by keeping step sensors off.",
+                  "القفل المباشر في مجال نظيف أو المعايرة بالشمس والقمر أدق. يوفر البطارية بإبقاء حسّاسات الخطوات متوقفة.")),
+            Triple("on", t("On (opt-in indoor average)", "مُفعّل (متوسط داخلي اختياري)"),
+                t("Walk across 3+ spots indoors to average readings. Automatically bypassed whenever the magnetic field is clean (≥75% match).",
+                  "امشِ عبر 3 أماكن أو أكثر في الداخل لحساب المتوسط. يُتجاوز تلقائيًا عندما يكون المجال المغناطيسي نظيفًا (تطابق ≥75%)."))
+        ), if (roomAverageEnabled) "on" else "off") { k ->
+            val enable = k == "on"
+            roomAverageEnabled = enable
+            QiblaStore.setRoomAverageEnabled(this, enable)
+            if (!enable) {
+                tuner.reset()
+                stepGate.reset()
+                lastStepCounterTotal = Float.NaN
+                unregisterStepSensors()
+                if (src == Src.AVG) resetFix()
+                renderAverageBar()
+            } else {
+                if (resumed) registerStepSensors()
+                resetFix()
+            }
+            buildSettings()
         }
 
         settingsView.addView(sectionTitle(t("DEVICE COMPASS TRIM", "تصحيح بوصلة الجهاز")))
@@ -1341,11 +1423,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     /** Forget the current direction, Sun Calibration, and cached roomBias / spot history cleanly. */
     private fun resetFix() {
-        offset = null; src = Src.NONE; goodSince = 0L; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
+        offset = null; src = Src.NONE; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
         anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L
         prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
+        rawMagHeading = null; rawMagAt = 0L
         lastStepCounterTotal = Float.NaN
         kaabaTestMode = false
+        lockEngine.resetLockState()
         stepGate.reset()
         tuner.reset()
     }
@@ -1354,7 +1438,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun expireHold() {
         val wasSky = src == Src.SKY
         offset = null; src = Src.NONE; anchorAt = 0L; skyAnchorAt = 0L
-        goodSince = 0L; fairSince = 0L; smX = Double.NaN
+        fairSince = 0L; smX = Double.NaN
+        lockEngine.resetLockState()
         if (wasSky) tuner.setSunCalibrationActive(false)
     }
 
@@ -1397,20 +1482,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         Build.VERSION.SDK_INT < 29 ||
             checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
 
-    override fun onResume() {
-        super.onResume()
-        resumed = true
-        resetFix()
-        gameHeading = null; skyGameHeading = null; magHeading = null; skyMagHeading = null; haveUp = false
-        gameAt = 0L; magAt = 0L; fieldAt = 0L; accelAt = 0L
-        bStrength = Double.NaN; bDip = Double.NaN; quality = Q.UNKNOWN
-        latestStrength = Double.NaN; latestDip = Double.NaN
-        magAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
-        rotAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
-        gameSensor = register(Sensor.TYPE_GAME_ROTATION_VECTOR)
-        rotSensor = register(Sensor.TYPE_ROTATION_VECTOR) ?: register(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
-        accelSensor = if (rotSensor == null) register(Sensor.TYPE_ACCELEROMETER) else null
-        magSensor = register(Sensor.TYPE_MAGNETIC_FIELD)
+    private fun registerStepSensors() {
+        unregisterStepSensors()
+        if (!roomAverageEnabled) return
         if (canUseHardwareStepSensors()) {
             stepDetectorSensor = register(Sensor.TYPE_STEP_DETECTOR)
             stepCounterSensor = if (stepDetectorSensor == null) register(Sensor.TYPE_STEP_COUNTER) else null
@@ -1420,6 +1494,37 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         hasHardwareStepSensor = stepDetectorSensor != null || stepCounterSensor != null
         linSensor = if (!hasHardwareStepSensor) register(Sensor.TYPE_LINEAR_ACCELERATION) else null
+    }
+
+    private fun unregisterStepSensors() {
+        stepDetectorSensor?.let { sm.unregisterListener(this, it) }
+        stepCounterSensor?.let { sm.unregisterListener(this, it) }
+        linSensor?.let { sm.unregisterListener(this, it) }
+        stepDetectorSensor = null
+        stepCounterSensor = null
+        linSensor = null
+        hasHardwareStepSensor = false
+        lastStepCounterTotal = Float.NaN
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        resetFix()
+        lockEngine.resetAll()
+        gameHeading = null; skyGameHeading = null; magHeading = null; skyMagHeading = null; haveUp = false
+        rawMagHeading = null; rawMagAt = 0L
+        gameAt = 0L; magAt = 0L; fieldAt = 0L; accelAt = 0L
+        bStrength = Double.NaN; bDip = Double.NaN; quality = Q.UNKNOWN
+        magAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+        rotAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
+        gameSensor = register(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        rotSensor = register(Sensor.TYPE_ROTATION_VECTOR) ?: register(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
+        accelSensor = if (rotSensor == null) {
+            register(Sensor.TYPE_GRAVITY) ?: register(Sensor.TYPE_ACCELEROMETER)
+        } else null
+        magSensor = register(Sensor.TYPE_MAGNETIC_FIELD)
+        if (roomAverageEnabled) registerStepSensors() else unregisterStepSensors()
         if (locSource == QiblaStore.SOURCE_GPS || lat.isNaN()) {
             startLocation()
         }
@@ -1437,6 +1542,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         kaabaTestMode = false
         updates.onPause()
         sm.unregisterListener(this)
+        locationCancelSignal?.cancel()
+        locationCancelSignal = null
         try { lm.removeUpdates(this) } catch (_: Exception) {}
         handler.removeCallbacksAndMessages(null)
         vibrator?.cancel()
@@ -1444,6 +1551,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     override fun onDestroy() {
+        ioExecutor.shutdownNow()
         tts?.shutdown()
         tts = null
         updates.close()
@@ -1462,21 +1570,55 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
             }
             if (lat.isNaN()) {
-                Cities.querySahlAdhanLocation(this)?.let {
-                    setLocation(it.first, it.second, 0.0, -1f, it.third.ifBlank { t("Sahl Adhan", "سهل للأذان") }, QiblaStore.SOURCE_SAHL_ADHAN)
-                }
+                querySahlAdhanLocationAsync()
             }
             return
         }
+        locationCancelSignal?.cancel()
+        locationCancelSignal = null
         try { lm.removeUpdates(this) } catch (_: SecurityException) {}
         val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
         gpsFastMode = nearKaaba
         val gpsInterval = if (nearKaaba) 1000L else 2000L
-        for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-            if (prov == LocationManager.GPS_PROVIDER && !fine) continue
+
+        val providers = ArrayList<String>(3)
+        var hasFused = false
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                if (lm.hasProvider(LocationManager.FUSED_PROVIDER)) {
+                    providers.add(LocationManager.FUSED_PROVIDER)
+                    hasFused = true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (fine) providers.add(LocationManager.GPS_PROVIDER)
+        providers.add(LocationManager.NETWORK_PROVIDER)
+
+        for (prov in providers) {
             try {
                 lm.getLastKnownLocation(prov)?.let { onLocationChanged(it) }
-                lm.requestLocationUpdates(prov, if (prov == LocationManager.GPS_PROVIDER) gpsInterval else 2000L, 0f, this)
+                val interval = if (prov == LocationManager.GPS_PROVIDER) gpsInterval else 2000L
+                lm.requestLocationUpdates(prov, interval, 0f, this)
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            val sig = CancellationSignal()
+            locationCancelSignal = sig
+            val oneShotProv = when {
+                Build.VERSION.SDK_INT >= 31 && hasFused -> LocationManager.FUSED_PROVIDER
+                fine -> LocationManager.GPS_PROVIDER
+                else -> LocationManager.NETWORK_PROVIDER
+            }
+            try {
+                lm.getCurrentLocation(oneShotProv, sig, mainExecutor) { loc ->
+                    if (loc != null && resumed && !isFinishing && !isDestroyed) {
+                        onLocationChanged(loc)
+                    }
+                }
             } catch (_: SecurityException) {
             } catch (_: IllegalArgumentException) {
             }
@@ -1513,8 +1655,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return
         }
 
-        val source = if (l.provider == LocationManager.GPS_PROVIDER) "GPS" else t("Network", "الشبكة")
+        val source = when {
+            l.provider == LocationManager.GPS_PROVIDER -> "GPS"
+            Build.VERSION.SDK_INT >= 31 && l.provider == LocationManager.FUSED_PROVIDER -> "GPS"
+            else -> t("Network", "الشبكة")
+        }
         if (lat.isFinite() && (abs(lat - l.latitude) > 0.01 || abs(lon - l.longitude) > 0.01)) resetFix()
+        restoredGpsSnapshot = false
         locAt = at
         lastLocProvider = l.provider ?: ""
         setLocation(l.latitude, l.longitude, if (l.hasAltitude()) l.altitude else 0.0,
@@ -1527,17 +1674,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     override fun onProviderEnabled(provider: String) {}
     override fun onProviderDisabled(provider: String) {}
 
-    private fun setLocation(la: Double, lo: Double, altM: Double, acc: Float, label: String, source: String) {
+    private fun setLocation(la: Double, lo: Double, altM: Double, acc: Float, label: String, source: String, persist: Boolean = true) {
         if (!Reliability.coordinates(la, lo)) return
         lat = la; lon = lo; locAcc = acc; locLabel = label; locSource = source
         val altitude = if (altM.isFinite()) altM.coerceIn(-12_000.0, 100_000.0) else 0.0
         geo = GeomagneticField(la.toFloat(), lo.toFloat(), altitude.toFloat(), System.currentTimeMillis())
 
+        val nowEl = SystemClock.elapsedRealtime()
         val moved = lastStoreLat.isNaN() || abs(lastStoreLat - la) > 0.002 || abs(lastStoreLon - lo) > 0.002 || lastStoreSource != source
-        QiblaStore.save(this, la, lo, label, source, System.currentTimeMillis())
-        if (moved) {
-            lastStoreLat = la; lastStoreLon = lo; lastStoreSource = source
-            QiblaStore.notifyUpdated(this)
+        if (persist && QiblaStore.shouldPersistLocation(la, lo, acc, source, nowEl, lastStoreLat, lastStoreLon, lastStoreAcc, lastStoreSource, lastStoreAt)) {
+            QiblaStore.save(this, la, lo, label, source, System.currentTimeMillis())
+            lastStoreLat = la; lastStoreLon = lo; lastStoreAcc = acc; lastStoreSource = source; lastStoreAt = nowEl
+            if (moved) QiblaStore.notifyUpdated(this)
         }
         updateLocationBadge()
     }
@@ -1600,15 +1748,28 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 fuse(now)
             }
             Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR -> {
-                rotAccuracy = ev.accuracy
-                if (ev.values.size >= 5 && ev.values[4] > Math.toRadians(15.0))
-                    rotAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
                 SensorManager.getRotationMatrixFromVector(rmRot, ev.values)
                 if (gameSensor == null) { up[0] = rmRot[6]; up[1] = rmRot[7]; up[2] = rmRot[8]; haveUp = true }
                 magHeading = headingOf(rmRot)
                 skyMagHeading = tiltedHeadingOf(rmRot)
                 magAt = now
+                val headAccRad = if (ev.values.size >= 5) ev.values[4] else null
+                val fusedVsRaw = liveFusedVsRawDeg(now)
+                val fieldPassesGood = evalQuality(now) == Q.GOOD
+                rotAccuracy = CompassLockEngine.effectiveRotationAccuracy(
+                    reportedRotAccuracy = ev.accuracy,
+                    headingAccuracyRad = headAccRad,
+                    magAccuracy = magAccuracy,
+                    fieldPassesGood = fieldPassesGood,
+                    fusedVsRawDeg = fusedVsRaw
+                )
                 if (gameSensor == null) fuse(now)
+            }
+            Sensor.TYPE_GRAVITY -> {
+                val norm = sqrt(ev.values.take(3).sumOf { (it * it).toDouble() })
+                if (norm !in 7.0..12.0) { accelAt = 0L; return }
+                gravity[0] = ev.values[0]; gravity[1] = ev.values[1]; gravity[2] = ev.values[2]
+                accelAt = now
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 val norm = sqrt(ev.values.take(3).sumOf { (it * it).toDouble() })
@@ -1617,18 +1778,20 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 accelAt = now
             }
             Sensor.TYPE_STEP_DETECTOR -> {
-                tuner.onRealSteps(1, now)
+                if (roomAverageEnabled) tuner.onRealSteps(1, now)
             }
             Sensor.TYPE_STEP_COUNTER -> {
-                val total = ev.values[0]
-                if (lastStepCounterTotal.isFinite()) {
-                    val delta = (total - lastStepCounterTotal).toInt()
-                    if (delta > 0) tuner.onRealSteps(delta, now)
+                if (roomAverageEnabled) {
+                    val total = ev.values[0]
+                    if (lastStepCounterTotal.isFinite()) {
+                        val delta = (total - lastStepCounterTotal).toInt()
+                        if (delta > 0) tuner.onRealSteps(delta, now)
+                    }
+                    lastStepCounterTotal = total
                 }
-                lastStepCounterTotal = total
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
-                if (!hasHardwareStepSensor) {
+                if (roomAverageEnabled && !hasHardwareStepSensor) {
                     val ax = ev.values[0]; val ay = ev.values[1]; val az = ev.values[2]
                     val m = sqrt((ax * ax + ay * ay + az * az).toDouble())
                     val confirmedSteps = stepGate.onLinearAccel(m, now)
@@ -1649,32 +1812,40 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 val vUp = bx * up[0] + by * up[1] + bz * up[2]
                 val dip = Math.toDegrees(asin((-vUp / b).coerceIn(-1.0, 1.0)))
-                latestStrength = b; latestDip = dip
-                val k = 0.28
-                bStrength = if (bStrength.isNaN()) b else bStrength + k * (b - bStrength)
-                bDip = if (bDip.isNaN()) dip else bDip + k * (dip - bDip)
+                lockEngine.pushFieldSample(b, dip)
+                bStrength = lockEngine.filteredStrength
+                bDip = lockEngine.filteredDip
                 if (rotSensor == null && gameSensor == null) fuse(now)
             }
         }
     }
 
-    private fun fieldError(): Pair<Double, Double>? {
-        val g = geo ?: return null
-        if (!Reliability.fresh(SystemClock.elapsedRealtime(), fieldAt, Reliability.SENSOR_MAX_AGE_MS) ||
-            bStrength.isNaN() || bDip.isNaN()) return null
-        val expected = g.fieldStrength / 1000.0
-        return Pair(max(abs(bStrength - expected), abs(latestStrength - expected)) / expected,
-            max(abs(bDip - g.inclination), abs(latestDip - g.inclination)))
+    private fun liveFusedVsRawDeg(now: Long): Double {
+        val mh = magHeading
+        val rm = rawMagHeading
+        return if (mh != null && rm != null &&
+            Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS) &&
+            Reliability.fresh(now, rawMagAt, Reliability.SENSOR_MAX_AGE_MS)
+        ) abs(Astro.norm180(mh - rm)) else Double.NaN
     }
 
-    private fun evalQuality(): Q {
-        val (se, de) = fieldError() ?: return Q.UNKNOWN
-        if ((geo?.horizontalStrength ?: 0f) < 5000f) return Q.BAD
-        return when {
-            se < 0.07 && de < 4.0 -> Q.GOOD
-            se < 0.15 && de < 8.0 -> Q.FAIR
-            else -> Q.BAD
-        }
+    private fun fieldError(now: Long = SystemClock.elapsedRealtime()): Pair<Double, Double>? {
+        val g = geo ?: return null
+        if (!Reliability.fresh(now, fieldAt, Reliability.SENSOR_MAX_AGE_MS)) return null
+        val expected = g.fieldStrength / 1000.0
+        return lockEngine.fieldError(expected, g.inclination.toDouble())
+    }
+
+    private fun evalQuality(now: Long = SystemClock.elapsedRealtime()): Q {
+        val (se, de) = fieldError(now) ?: return Q.UNKNOWN
+        return CompassLockEngine.evaluateQuality(
+            se = se,
+            de = de,
+            horizontalStrengthNt = geo?.horizontalStrength ?: 0f,
+            magAccuracy = magAccuracy,
+            fusedVsRawDeg = liveFusedVsRawDeg(now),
+            turnRateDegPerSec = turnRateDegPerSec
+        )
     }
 
     private fun calibrated() = magAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM &&
@@ -1693,9 +1864,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (offset != null && !Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) expireHold()
         val gh = gameHeading
         val mh = magHeading
-        quality = evalQuality()
-        if (gh == null || mh == null || !Reliability.fresh(now, magAt, 100L) ||
-            !Reliability.fresh(now, gameAt, 100L)) return
+        quality = evalQuality(now)
+        if (gh == null || mh == null ||
+            !Reliability.fresh(now, magAt, CompassLockEngine.DUAL_SENSOR_FRESHNESS_MS) ||
+            !Reliability.fresh(now, gameAt, CompassLockEngine.DUAL_SENSOR_FRESHNESS_MS)) return
         val trueH = Reliability.applyDeviceTrim(Reliability.trueHeading(mh, g.declination.toDouble()), deviceTrimDeg)
         val d = Astro.norm180(trueH - gh)
         val dt = if (lastFuse == 0L) 0.02 else min(0.5, (now - lastFuse) / 1000.0)
@@ -1703,18 +1875,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val stillness = CompassTuner.stillnessWeight(turnRateDegPerSec)
         val follow = (1.0 - exp(-dt / 1.5)) * stillness
 
-        val usableSingle = quality == Q.FAIR || (quality == Q.GOOD && method == "average")
-        if (quality == Q.GOOD && calibrated() && method != "average") {
-            if (goodSince == 0L) goodSince = now
+        val goodAndCal = quality == Q.GOOD && calibrated()
+        val goodSettled = lockEngine.updateGoodLock(goodAndCal, now)
+        val usableFair = quality == Q.FAIR
+        if (goodAndCal) {
             fairSince = 0L
             val o = offset
-            val tuned = tuner.lastResult
             if (o == null || src != Src.GOOD) {
-                if (now - goodSince > 300) {
-                    // Cross-check against ready multi-spot consensus to avoid snapping to a single distorted spot.
-                    offset = if (tuned.ready && tuned.offsetDeg != null && abs(Astro.norm180(d - tuned.offsetDeg)) > 6.0) {
-                        Astro.norm180(tuned.offsetDeg + 0.35 * Astro.norm180(d - tuned.offsetDeg))
-                    } else d
+                if (goodSettled) {
+                    offset = CompassLockEngine.resolveCleanGoodOffset(d)
                     src = Src.GOOD
                 }
             } else {
@@ -1722,24 +1891,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             lastGoodAt = now
         } else {
-            goodSince = 0L
             if (method == "strict") {
                 fairSince = 0L
-            } else if (usableSingle && calibrated() && src == Src.NONE) {
+            } else if (usableFair && calibrated() && src == Src.NONE) {
                 if (fairSince == 0L) fairSince = now
                 if (now - fairSince > 700) { offset = d; src = Src.FAIR }
-            } else if (usableSingle && calibrated() && src == Src.FAIR) {
+            } else if (usableFair && calibrated() && src == Src.FAIR) {
                 val o = offset ?: d
                 offset = Astro.norm180(o + follow * Astro.norm180(d - o))
-            } else if (!usableSingle) fairSince = 0L
+            } else if (!usableFair) fairSince = 0L
         }
-        if (quality == Q.GOOD && calibrated() || src == Src.FAIR && usableSingle && calibrated()) anchorAt = now
+        if (goodAndCal || src == Src.FAIR && usableFair && calibrated()) anchorAt = now
         collectForAverage(d, gh, now)
     }
 
     private fun collectForAverage(d: Double, gh: Double, now: Long) {
-        if (src == Src.SKY || tuner.sunCalibrationActive) return
-        val fe = fieldError() ?: return
+        if (!roomAverageEnabled || src == Src.SKY || tuner.sunCalibrationActive) return
+        val fe = fieldError(now) ?: return
         val activeInterference = quality == Q.BAD ||
             CompassTuner.earthFieldMatch(fe.first, fe.second) < CompassTuner.MIN_EARTH_FIELD_MATCH
         if (activeInterference) return
@@ -1759,7 +1927,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (!committed) return
         if (method == "strict" || src == Src.GOOD || src == Src.SKY || tuner.isEmpty()) return
         val res = tuner.lastResult
-        val tunedOffset = tuner.effectiveRoomBiasDeg() ?: return
+        val tunedOffset = tuner.effectiveRoomBiasDeg(fe.first, fe.second, roomAverageEnabled) ?: return
         if (res.ready) {
             anchorAt = now
             offset = tunedOffset
@@ -1773,18 +1941,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     private fun spotsSeen(): Int = tuner.spotsSeen()
 
-    private fun hasValidLocation(now: Long): Boolean {
-        if (!Reliability.coordinates(lat, lon)) return false
-        return if (locSource == QiblaStore.SOURCE_GPS) {
-            Reliability.fresh(now, locAt, Reliability.LOCATION_MAX_AGE_MS)
-        } else {
-            true
-        }
-    }
+    private fun hasValidLocation(now: Long): Boolean =
+        CompassLockEngine.isLocationUsable(lat, lon, locSource, now, locAt, restoredGpsSnapshot)
 
     private fun currentHeading(): Double? {
         val now = SystemClock.elapsedRealtime()
-        quality = evalQuality()
+        quality = evalQuality(now)
         if (!hasValidLocation(now)) return null
         val canTest = Reliability.canTestAtKaaba(lat, lon, locAcc)
         if (!canTest) kaabaTestMode = false
@@ -1802,7 +1964,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (gameSensor != null) return if (gh != null && magHeading != null && o != null &&
             Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
             Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) Astro.norm360(gh + o) else null
-        if (method == "average") return null
         val mh = magHeading ?: return null
         val g = geo ?: return null
         return if (calibrated() && (quality == Q.GOOD || quality == Q.FAIR && method != "strict")) {
@@ -1853,8 +2014,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun renderAverageBar() {
-        val relevant = !shadowMode && method != "strict" && magSensor != null && gameSensor != null &&
-            src != Src.SKY && (src != Src.GOOD || method == "average")
+        val relevant = roomAverageEnabled && !shadowMode && method != "strict" && magSensor != null && gameSensor != null &&
+            src != Src.SKY && src != Src.GOOD
         avgMeter.visibility = if (relevant) View.VISIBLE else View.GONE
         avgTv.visibility = avgMeter.visibility
         if (!relevant) return
@@ -2113,11 +2274,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     turnTv.text = t("No compass in this phone", "لا توجد بوصلة في هذا الهاتف")
                     setStatus(t("Switch to ☀️ Sun & Moon mode above for magnet-free Qibla guidance.", "بدّل إلى وضع ☀️ الشمس والقمر أعلاه لتحديد القبلة بدون بوصلة."), RED, RED_SOFT)
                 }
-                gameSensor == null && method == "average" -> {
-                    turnTv.text = t("Room average unavailable", "متوسط الغرفة غير متاح")
-                    setStatus(t("This mode requires a game rotation vector. Choose Smart or Strict in Settings for the available compass.",
-                        "يتطلب هذا الوضع حساس دوران نسبي. اختر الوضع الذكي أو الصارم في الإعدادات."), ORANGE, ORANGE_SOFT)
-                }
                 magHeading == null -> {
                     turnTv.text = t("Hold the phone flat", "أمسك الهاتف بشكل مستوٍ")
                     setStatus(t("Keep the screen facing up, away from metal and magnets.", "اجعل الشاشة لأعلى بعيدًا عن المعادن والمغناطيس."), ORANGE, ORANGE_SOFT)
@@ -2210,6 +2366,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val errTxt = formatUncertaintyDeg(gpsErrDeg)
             val gpsNote = if (showGpsErr) t(" (GPS uncertainty $errTxt near Kaaba)",
                 " (دقة GPS $errTxt قرب الكعبة)") else ""
+            val updatingLocNote = if (locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot) {
+                t(" · Updating location…", " · جاري تحديث الموقع…")
+            } else ""
             val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
             val trimNote = if (!isSky && deviceTrimDeg != 0.0) {
@@ -2220,8 +2379,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 kaabaTestMode -> {
                     val distInt = distM.roundToInt()
                     setStatus(
-                        t("🧪 Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote",
-                          "🧪 وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote"),
+                        t("🧪 Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote$updatingLocNote",
+                          "🧪 وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote$updatingLocNote"),
                         ORANGE, ORANGE_SOFT
                     )
                 }
@@ -2229,33 +2388,35 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     val remSec = max(0L, (Reliability.SKY_HOLD_MAX_AGE_MS - (now - skyAnchorAt)) / 1000L)
                     val bodyName = if (skyBodyIsMoon) t("Moon", "القمر") else t("Sun", "الشمس")
                     setStatus(
-                        t("🎯 Fine-tuned from $bodyName — gyro-locked (${remSec}s left, magnet ignored)$gpsNote",
-                          "🎯 تمت المعايرة من $bodyName — مثبّت بالجيروسكوب (متبقي ${remSec} ث، تجاهل المغناطيس)$gpsNote"),
+                        t("🎯 Fine-tuned from $bodyName — gyro-locked (${remSec}s left, magnet ignored)$gpsNote$updatingLocNote",
+                          "🎯 تمت المعايرة من $bodyName — مثبّت بالجيروسكوب (متبقي ${remSec} ث، تجاهل المغناطيس)$gpsNote$updatingLocNote"),
                         GREEN, GREEN_SOFT
                     )
                 }
                 quality == Q.UNKNOWN -> setStatus(t("Recent reference only — field checks unavailable; direction may drift.",
-                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote + trimNote, ORANGE, ORANGE_SOFT)
+                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 !calibrated() -> setStatus(t("Holding the last good direction. Wave the phone in a figure‑8 to recalibrate the compass.",
-                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote + trimNote, ORANGE, ORANGE_SOFT)
+                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 quality == Q.BAD -> {
                     val mins = (now - lastGoodAt) / 60000
                     setStatus(t("Interference here — the compass is being ignored. The gyroscope is holding a recent direction (may drift).",
                                 "يوجد تشويش هنا — تم تجاهل البوصلة، والجيروسكوب يحتفظ باتجاه حديث قد ينحرف.") +
                         (if (lastGoodAt == 0L || mins >= 2) t(" Step to a clean spot (green bar) to refresh.", " انتقل إلى مكان نظيف (شريط أخضر) للتحديث.") else "") +
-                        gpsNote + yawNote + trimNote,
+                        gpsNote + yawNote + trimNote + updatingLocNote,
                         ORANGE, ORANGE_SOFT)
                 }
-                approx -> setStatus(t("Approximate. Walk slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
-                                      "تقريبي. امشِ ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
+                approx && roomAverageEnabled -> setStatus(t("Approximate. Walk slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
+                                      "تقريبي. امشِ ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                approx -> setStatus(t("Approximate — slight magnetic disturbance here. Step away from metal for a clean lock.",
+                                      "تقريبي — يوجد تشويش مغناطيسي بسيط هنا. ابتعد عن المعادن للحصول على قفل نظيف.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 src == Src.AVG -> {
                     val spreadTxt = if (tunedRes.spreadDeg.isFinite()) " (±${f1(tunedRes.spreadDeg)}°)" else ""
-                    setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote$trimNote",
-                                "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote$trimNote"), ORANGE, ORANGE_SOFT)
+                    setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote$trimNote$updatingLocNote",
+                                "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote$trimNote$updatingLocNote"), ORANGE, ORANGE_SOFT)
                 }
                 quality == Q.FAIR -> setStatus(t("Estimate — using a recent reference (small disturbance here now).",
-                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
-                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن") + gpsNote + yawNote + trimNote, GREEN, GREEN_SOFT)
+                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                else -> setStatus(t("Field checks passed — verify away from metal", "اجتاز فحص المجال — تحقق بعيدًا عن المعادن") + gpsNote + yawNote + trimNote + updatingLocNote, GREEN, GREEN_SOFT)
             }
         }
     }

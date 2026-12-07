@@ -145,22 +145,26 @@ object SahlUnionApps {
                     setRequestProperty("User-Agent", "SahlUnion")
                     setRequestProperty("Accept", "application/vnd.github+json")
                 }
-                if (con.responseCode in 200..299) {
-                    val body = con.inputStream.bufferedReader().readText()
-                    val assets = JSONObject(body).optJSONArray("assets")
-                    var apkUrl: String? = null
-                    if (assets != null) {
-                        for (i in 0 until assets.length()) {
-                            val a = assets.getJSONObject(i)
-                            val name = a.optString("name", "")
-                            if (name.endsWith(".apk", ignoreCase = true)) {
-                                apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotEmpty() }
-                                break
+                try {
+                    if (con.responseCode in 200..299) {
+                        val body = con.inputStream.bufferedReader().use { it.readText() }
+                        val assets = JSONObject(body).optJSONArray("assets")
+                        var apkUrl: String? = null
+                        if (assets != null) {
+                            for (i in 0 until assets.length()) {
+                                val a = assets.getJSONObject(i)
+                                val name = a.optString("name", "")
+                                if (name.endsWith(".apk", ignoreCase = true)) {
+                                    apkUrl = a.optString("browser_download_url", "").takeIf { it.isNotEmpty() }
+                                    break
+                                }
                             }
                         }
-                    }
-                    apkUrl ?: fallback
-                } else fallback
+                        apkUrl ?: fallback
+                    } else fallback
+                } finally {
+                    con.disconnect()
+                }
             } catch (_: Exception) {
                 fallback
             }
