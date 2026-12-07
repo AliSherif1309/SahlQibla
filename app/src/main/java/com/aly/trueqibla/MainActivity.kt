@@ -54,6 +54,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -87,7 +88,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var permissionAsked = false
     private var rotAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
     private var lastDisplayRotation = -1
-    private var linSensor: Sensor? = null     // linear acceleration: used only to notice real steps
+    private var linSensor: Sensor? = null           // fallback walking-cadence step gate when no hardware step sensor
+    private var stepDetectorSensor: Sensor? = null  // hardware TYPE_STEP_DETECTOR
+    private var stepCounterSensor: Sensor? = null   // hardware TYPE_STEP_COUNTER
+    private var hasHardwareStepSensor = false
+    private var lastStepCounterTotal = Float.NaN
     private var vibrator: Vibrator? = null
 
     // location
@@ -107,7 +112,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val up = FloatArray(3)          // world "up" expressed in phone coordinates
     private var haveUp = false
     private var gameHeading: Double? = null
+    private var skyGameHeading: Double? = null // 3D tilt-compensated heading when aiming upward at Sun/Moon
     private var magHeading: Double? = null  // magnetic north based (declination not yet added)
+    private var skyMagHeading: Double? = null
     private var magAt = 0L
     private var magAccuracy = SensorManager.SENSOR_STATUS_UNRELIABLE
     private var bStrength = Double.NaN      // µT, smoothed
@@ -125,16 +132,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // automatic indoor fine-tuning & multi-spot averaging
     private val tuner = CompassTuner()
+    private val stepGate = StepEnergyGate()
     private var prevGameHeading = Double.NaN
     private var prevGameAt = 0L
     private var turnRateDegPerSec = 0.0
-    // motion/step detector: easier zero-permission spot detection for slow flat walking & small rooms
-    private var steps = 0
-    private var lastStepAt = 0L
-    private var accelHigh = false
-    private var moveStartAt = 0L
-    private var lastSpotB = Double.NaN
-    private var lastSpotDip = Double.NaN
     private var gpsFastMode = false
     private var lastLocProvider = ""
     private var goodSince = 0L
@@ -460,24 +461,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         updateCalibHeader()
 
         matBtn = TextView(this).apply {
-            text = t("🕌 Prayer-mat mode", "🕌 وضع سجادة الصلاة")
+            text = t("Prayer-mat mode", "وضع سجادة الصلاة")
             textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
             setPadding(dp(14), dp(11), dp(14), dp(11))
             background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(1), GREEN); cornerRadius = dp(12).toFloat() }
             isClickable = true
             setOnClickListener { setMatMode(true) }
+            setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GREEN, sizeDp = 20)
         }
         root.addView(matBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
 
-        avgTv = TextView(this).apply { textSize = 13f; setTextColor(MUTED) }
-        root.addView(avgTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
-        avgMeter = MeterView(this).apply { trackColor = RING }
-        root.addView(avgMeter, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-
+        // Magnetic-field quality indicator (strictly matches 0–100% Earth-field match, separated from room-averaging)
         meterTv = TextView(this).apply { textSize = 13f; setTextColor(MUTED) }
         root.addView(meterTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
         meter = MeterView(this).apply { trackColor = RING }
         root.addView(meter, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        // Room-averaging progress indicator (separate from live magnetic-field quality)
+        avgTv = TextView(this).apply { textSize = 13f; setTextColor(MUTED) }
+        root.addView(avgTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) })
+        avgMeter = MeterView(this).apply { trackColor = RING }
+        root.addView(avgMeter, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
 
         infoTv = TextView(this).apply { textSize = 13f; setTextColor(MUTED); setLineSpacing(0f, 1.15f) }
         root.addView(infoTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
@@ -497,7 +501,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         buildSettings()
         val both = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(mainView); addView(settingsView) }
-        scroll = ScrollView(this).apply { addView(both); setBackgroundColor(BG) }
+        scroll = ScrollView(this).apply {
+            addView(both)
+            setBackgroundColor(BG)
+            clipToPadding = false
+        }
 
         // prayer-mat mode: dark full screen, dim live arrow, no vibration; tap anywhere to exit
         matDial = QiblaView(this).apply {
@@ -530,7 +538,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             addView(matOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         setContentView(frameRoot)
-        SahlCore.applySafeInsets(frameRoot)
+        applyScrollableWindowInsets(frameRoot, scroll)
         applySystemBarAppearance()
 
         if (savedInstanceState?.getBoolean("settingsOpen", false) == true) showSettings(true)
@@ -549,6 +557,42 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         updateLocationBadge()
     }
+
+    private fun applyScrollableWindowInsets(container: View, scrollable: ScrollView) {
+        val baseBottom = dp(24)
+        container.setOnApplyWindowInsetsListener { v, insets ->
+            val (il, it, ir, ib) = if (Build.VERSION.SDK_INT >= 30) {
+                val topMask = android.view.WindowInsets.Type.statusBars() or
+                    android.view.WindowInsets.Type.displayCutout()
+                val topIns = insets.getInsets(topMask)
+                val navIns = insets.getInsets(android.view.WindowInsets.Type.navigationBars())
+                intArrayOf(max(topIns.left, navIns.left), topIns.top, max(topIns.right, navIns.right), navIns.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                intArrayOf(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom
+                )
+            }
+            v.setPadding(il, it, ir, 0)
+            scrollable.setPadding(0, 0, 0, baseBottom + ib)
+            insets
+        }
+        container.requestApplyInsets()
+    }
+
+    private fun setTextIcon(tv: TextView, startRes: Int? = null, endRes: Int? = null, tint: Int, sizeDp: Int = 20) {
+        val px = dp(sizeDp)
+        val s = startRes?.let { getDrawable(it)?.mutate()?.apply { setBounds(0, 0, px, px); setTint(tint) } }
+        val e = endRes?.let { getDrawable(it)?.mutate()?.apply { setBounds(0, 0, px, px); setTint(tint) } }
+        tv.compoundDrawablePadding = dp(6)
+        tv.setCompoundDrawablesRelative(s, null, e, null)
+    }
+
+    private fun formatUncertaintyDeg(errDeg: Double): String =
+        if (errDeg < 10.0) "±${f1(errDeg)}°" else "±${errDeg.roundToInt()}°"
 
     private fun applySystemBarAppearance() {
         if (Build.VERSION.SDK_INT >= 30) {
@@ -606,17 +650,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     private fun updateCalibHeader() {
         calibToggleTv.text = if (calibExpanded) {
-            t("▾ Hide calibration & field guide", "▾ إخفاء دليل المعايرة والمجال")
+            t("Hide calibration & field guide", "إخفاء دليل المعايرة والمجال")
         } else {
-            t("▸ Magnetic interference / calibration guide", "▸ دليل المعايرة والتشويش المغناطيسي")
+            t("Magnetic interference / calibration guide", "دليل المعايرة والتشويش المغناطيسي")
         }
+        setTextIcon(
+            calibToggleTv,
+            startRes = if (calibExpanded) R.drawable.ic_expand_more else R.drawable.ic_chevron_right,
+            tint = ORANGE,
+            sizeDp = 18
+        )
     }
 
     private fun updateLocationBadge() {
         val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
+        val distM = if (!lat.isNaN()) Astro.distanceKm(lat, lon) * 1000.0 else Double.POSITIVE_INFINITY
         val bearingErr = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
             Reliability.bearingUncertaintyDeg(lat, lon, locAcc) else 0.0
-        val errSuffix = if (bearingErr >= 2.0) " · \u2066±${bearingErr.toInt()}°\u2069" else ""
+        val showErr = locSource == QiblaStore.SOURCE_GPS && locAcc > 0f &&
+            (distM < Reliability.KAABA_CLOSE_RADIUS_M || bearingErr >= 2.0)
+        val errSuffix = if (showErr) " · \u2066${formatUncertaintyDeg(bearingErr)}\u2069" else ""
+        val isSahlAdhan = !lat.isNaN() && locSource == QiblaStore.SOURCE_SAHL_ADHAN && !nearKaaba
         val text = when {
             lat.isNaN() -> t("📍 Choose City / Enable GPS", "📍 اختر مدينة / فعّل GPS")
             locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") +
@@ -624,17 +678,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) ->
                 t("⚠ Tap for Live GPS (near Kaaba: ", "⚠ اضغط لتفعيل GPS المباشر (قريب من الكعبة: ") + locLabel + ")"
             locSource == QiblaStore.SOURCE_CITY -> t("🏙️ Saved City: ", "🏙️ مدينة محفوظة: ") + locLabel
-            locSource == QiblaStore.SOURCE_SAHL_ADHAN -> t("🕌 Sahl Adhan: ", "🕌 سهل للأذان: ") + locLabel
+            locSource == QiblaStore.SOURCE_SAHL_ADHAN -> t("Sahl Adhan: ", "سهل للأذان: ") + locLabel
             locSource == QiblaStore.SOURCE_MANUAL -> t("📍 Manual: ", "📍 يدوي: ") + locLabel
             else -> t("📍 Saved: ", "📍 محفوظ: ") + locLabel
         }
         val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN()
         val warnNear = nearKaaba && (!isLive || bearingErr >= 5.0)
+        val badgeColor = when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD }
         locBadge.text = text
-        locBadge.setTextColor(when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD })
+        locBadge.setTextColor(badgeColor)
+        setTextIcon(locBadge, startRes = if (isSahlAdhan) R.drawable.ic_mosque else null, tint = badgeColor, sizeDp = 18)
         locBadge.background = GradientDrawable().apply {
             setColor(when { warnNear -> ORANGE_SOFT; isLive -> GREEN_SOFT; else -> GOLD_SOFT })
-            setStroke(dp(1), when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD })
+            setStroke(dp(1), badgeColor)
             cornerRadius = dp(14).toFloat()
         }
     }
@@ -672,16 +728,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     /**
      * One-tap Sky Auto-Tune & Device Compass Calibration:
      * Pointing the top of the phone toward the real Sun or Moon in Shadow Mode anchors the gyro
-     * for 2 minutes AND measures the exact magnetic compass azimuth bias so it can optionally be
-     * saved as a persistent Device Compass Trim (when outdoors in a clean/fair field).
+     * directly against the true celestial azimuth (using 3D tilt-compensated azimuth, zero magnetic
+     * declination, and disabling/zeroing roomBias) for 2 minutes, AND measures any clean-field
+     * magnetometer bias so it can optionally be saved as a persistent Device Compass Trim.
      */
     private fun lockFromSkyBody() {
         val now = SystemClock.elapsedRealtime()
-        val gh = gameHeading
+        val gh = skyGameHeading ?: gameHeading
         if (lat.isNaN() || gameSensor == null || gh == null || !Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS)) {
             Toast.makeText(
                 this,
-                t("Hold the phone flat to lock from the sky", "أمسك الهاتف بشكل مستوٍ للمعايرة من السماء"),
+                t("Aim the top of the phone toward the sky to lock", "وجّه أعلى الهاتف نحو السماء للمعايرة"),
                 Toast.LENGTH_SHORT
             ).show()
             return
@@ -696,29 +753,37 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             ).show()
             return
         }
+        val skyOffset = Reliability.skyCalibrationOffset(az, gh) ?: return
 
         val bodyName = if (shadowUseMoon) t("Moon", "القمر") else t("Sun", "الشمس")
-        val mh = magHeading
+        val mh = skyMagHeading ?: magHeading
         val g = geo
         val qNow = evalQuality()
+        val feNow = fieldError()
+        val matchOk = feNow != null && CompassTuner.earthFieldMatch(feNow.first, feNow.second) >= CompassTuner.MIN_EARTH_FIELD_MATCH
         val rawTrue = if (mh != null && g != null && Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) {
             Reliability.trueHeading(mh, g.declination.toDouble())
         } else null
+        val fusedHeadingNow = currentHeading()
+        val comparisonHeading = rawTrue ?: fusedHeadingNow
         val measuredTrim = if (rawTrue != null) Reliability.computeDeviceTrim(az, rawTrue) else null
-        val canSaveTrim = measuredTrim != null && calibrated() && (qNow == Q.GOOD || qNow == Q.FAIR)
+        val canSaveTrim = measuredTrim != null && calibrated() && matchOk && (qNow == Q.GOOD || qNow == Q.FAIR)
 
         fun applySessionLock() {
-            offset = Astro.norm180(az - gh)
+            tuner.setSunCalibrationActive(true)
+            stepGate.reset()
+            offset = skyOffset
             src = Src.SKY
             anchorAt = now
             skyAnchorAt = now
             skyBodyIsMoon = shadowUseMoon
             smX = Double.NaN
             if (vibOn) pulse(60)
+            buildSettings()
             setShadowMode(false)
         }
 
-        if (rawTrue == null) {
+        if (comparisonHeading == null) {
             applySessionLock()
             Toast.makeText(
                 this,
@@ -728,12 +793,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return
         }
 
-        val rawDelta = Astro.norm180(az - rawTrue)
+        val rawDelta = Astro.norm180(az - comparisonHeading)
         val dirWord = if (rawDelta >= 0) t("left", "يسارًا") else t("right", "يمينًا")
         val signTxt = (if (rawDelta >= 0) "+" else "") + f1(rawDelta) + "°"
-        val fieldDesc = when (qNow) {
-            Q.GOOD -> t("Clean magnetic field (safe to save)", "مجال مغناطيسي نظيف (آمن للحفظ)")
-            Q.FAIR -> t("Fair magnetic field (safe to save)", "مجال مغناطيسي مقبول (آمن للحفظ)")
+        val fieldDesc = when {
+            rawTrue == null -> t("Anchored directly to gyro — session lock only", "مثبّت مباشرة على الجيروسكوب — تثبيت مؤقت فقط")
+            qNow == Q.GOOD && matchOk -> t("Clean magnetic field (safe to save)", "مجال مغناطيسي نظيف (آمن للحفظ)")
+            qNow == Q.FAIR && matchOk -> t("Fair magnetic field (safe to save)", "مجال مغناطيسي مقبول (آمن للحفظ)")
             else -> t("Indoor magnetic interference — session lock only (step outside to save permanently)",
                       "تشويش مغناطيسي داخلي — تثبيت مؤقت فقط (اخرج لمكان مفتوح للحفظ الدائم)")
         }
@@ -809,9 +875,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (adhanLoc != null) {
             val adhanName = adhanLoc.third.ifBlank { "${f5(adhanLoc.first)}, ${f5(adhanLoc.second)}" }
             box.addView(TextView(this).apply {
-                text = t("🕌 Use Sahl Adhan ($adhanName)", "🕌 استخدام موقع سهل للأذان ($adhanName)")
+                text = t("Use Sahl Adhan ($adhanName)", "استخدام موقع سهل للأذان ($adhanName)")
                 textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD)
                 setPadding(dp(12), dp(9), dp(12), dp(9))
+                setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GOLD, sizeDp = 18)
                 background = GradientDrawable().apply {
                     setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(10).toFloat()
                 }
@@ -1065,8 +1132,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             text = t("Settings", "الإعدادات"); textSize = 22f; setTypeface(typeface, Typeface.BOLD); setTextColor(INK)
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         top.addView(TextView(this).apply {
-            text = t("✓ Done", "✓ تم"); textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN)
+            text = t("Done", "تم"); textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN)
             setPadding(dp(14), dp(8), dp(14), dp(8))
+            setTextIcon(this, startRes = R.drawable.ic_check, tint = GREEN, sizeDp = 18)
             background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(1), GREEN); cornerRadius = dp(18).toFloat() }
             isClickable = true
             setOnClickListener { showSettings(false) }
@@ -1098,6 +1166,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         settingsView.addView(sectionTitle(t("DEVICE COMPASS TRIM", "تصحيح بوصلة الجهاز")))
         val trimActive = deviceTrimDeg != 0.0
+        val hasAnyCalib = trimActive || src == Src.SKY || !tuner.isEmpty()
         val trimCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -1128,7 +1197,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(10), 0, 0)
         }
-        if (trimActive) {
+        if (hasAnyCalib) {
             trimActions.addView(TextView(this).apply {
                 text = t("Reset to 0°", "إعادة التعيين إلى 0°")
                 textSize = 14f
@@ -1146,7 +1215,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     saveDeviceTrim(0.0, "")
                     Toast.makeText(
                         this@MainActivity,
-                        t("Device compass trim reset to 0°", "تمت إعادة تعيين تصحيح بوصلة الجهاز إلى 0°"),
+                        t("Calibration reset (Sun, Trim & room average cleared)", "تمت إعادة تعيين المعايرة (مسح الشمس والتصحيح ومتوسط الغرفة)"),
                         Toast.LENGTH_SHORT
                     ).show()
                 }
@@ -1270,21 +1339,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         settingsView.addView(SahlUnionApps.strip(this, MUTED))
     }
 
-    /** Forget the current direction (e.g. after changing the method) and find it again. */
+    /** Forget the current direction, Sun Calibration, and cached roomBias / spot history cleanly. */
     private fun resetFix() {
         offset = null; src = Src.NONE; goodSince = 0L; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
         anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L
         prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
-        steps = 0; lastStepAt = 0L; accelHigh = false; moveStartAt = 0L
-        lastSpotB = Double.NaN; lastSpotDip = Double.NaN
+        lastStepCounterTotal = Float.NaN
         kaabaTestMode = false
+        stepGate.reset()
         tuner.reset()
     }
 
     /** Expire an aged gyro hold without discarding room-average spots being collected. */
     private fun expireHold() {
+        val wasSky = src == Src.SKY
         offset = null; src = Src.NONE; anchorAt = 0L; skyAnchorAt = 0L
         goodSince = 0L; fairSince = 0L; smX = Double.NaN
+        if (wasSky) tuner.setSunCalibrationActive(false)
     }
 
     private fun pulse(ms: Long) {
@@ -1322,11 +1393,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
     }
 
+    private fun canUseHardwareStepSensors(): Boolean =
+        Build.VERSION.SDK_INT < 29 ||
+            checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+
     override fun onResume() {
         super.onResume()
         resumed = true
         resetFix()
-        gameHeading = null; magHeading = null; haveUp = false
+        gameHeading = null; skyGameHeading = null; magHeading = null; skyMagHeading = null; haveUp = false
         gameAt = 0L; magAt = 0L; fieldAt = 0L; accelAt = 0L
         bStrength = Double.NaN; bDip = Double.NaN; quality = Q.UNKNOWN
         latestStrength = Double.NaN; latestDip = Double.NaN
@@ -1336,7 +1411,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         rotSensor = register(Sensor.TYPE_ROTATION_VECTOR) ?: register(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
         accelSensor = if (rotSensor == null) register(Sensor.TYPE_ACCELEROMETER) else null
         magSensor = register(Sensor.TYPE_MAGNETIC_FIELD)
-        linSensor = register(Sensor.TYPE_LINEAR_ACCELERATION)
+        if (canUseHardwareStepSensors()) {
+            stepDetectorSensor = register(Sensor.TYPE_STEP_DETECTOR)
+            stepCounterSensor = if (stepDetectorSensor == null) register(Sensor.TYPE_STEP_COUNTER) else null
+        } else {
+            stepDetectorSensor = null
+            stepCounterSensor = null
+        }
+        hasHardwareStepSensor = stepDetectorSensor != null || stepCounterSensor != null
+        linSensor = if (!hasHardwareStepSensor) register(Sensor.TYPE_LINEAR_ACCELERATION) else null
         if (locSource == QiblaStore.SOURCE_GPS || lat.isNaN()) {
             startLocation()
         }
@@ -1470,22 +1553,30 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun headingOf(r: FloatArray): Double? =
         Reliability.heading(r, windowManager.defaultDisplay.rotation)
 
+    @Suppress("DEPRECATION")
+    private fun tiltedHeadingOf(r: FloatArray): Double? =
+        Reliability.tiltedHeading(r, windowManager.defaultDisplay.rotation)
+
     private fun fallbackHeading(now: Long, magnetic: FloatArray) {
-        if (!Reliability.fresh(now, accelAt, 500L)) { magHeading = null; return }
+        if (!Reliability.fresh(now, accelAt, 500L)) { magHeading = null; skyMagHeading = null; return }
         if (!SensorManager.getRotationMatrix(rmRot, null, gravity, magnetic)) {
             magHeading = null
+            skyMagHeading = null
             return
         }
         if (gameSensor == null) {
             up[0] = rmRot[6]; up[1] = rmRot[7]; up[2] = rmRot[8]; haveUp = true
         }
-        magHeading = headingOf(rmRot); magAt = now
+        magHeading = headingOf(rmRot)
+        skyMagHeading = tiltedHeadingOf(rmRot)
+        magAt = now
         rotAccuracy = magAccuracy
     }
 
     override fun onSensorChanged(ev: SensorEvent) {
         val now = SystemClock.elapsedRealtime()
-        if (!Reliability.fresh(now, ev.timestamp / 1_000_000L, 500L)) return
+        val isStepEvent = ev.sensor.type == Sensor.TYPE_STEP_DETECTOR || ev.sensor.type == Sensor.TYPE_STEP_COUNTER
+        if (!isStepEvent && !Reliability.fresh(now, ev.timestamp / 1_000_000L, 500L)) return
         if (ev.values.any { !it.isFinite() }) return
         @Suppress("DEPRECATION")
         val rotation = windowManager.defaultDisplay.rotation
@@ -1496,6 +1587,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 up[0] = rmGame[6]; up[1] = rmGame[7]; up[2] = rmGame[8]; haveUp = true
                 if (gameAt != 0L && now - gameAt > Reliability.SENSOR_MAX_AGE_MS) resetFix()
                 val gh = headingOf(rmGame)
+                skyGameHeading = tiltedHeadingOf(rmGame)
                 if (gh != null && prevGameHeading.isFinite() && prevGameAt > 0L && now > prevGameAt) {
                     val dtSec = (now - prevGameAt) / 1000.0
                     if (dtSec in 0.005..0.5) {
@@ -1514,6 +1606,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 SensorManager.getRotationMatrixFromVector(rmRot, ev.values)
                 if (gameSensor == null) { up[0] = rmRot[6]; up[1] = rmRot[7]; up[2] = rmRot[8]; haveUp = true }
                 magHeading = headingOf(rmRot)
+                skyMagHeading = tiltedHeadingOf(rmRot)
                 magAt = now
                 if (gameSensor == null) fuse(now)
             }
@@ -1523,25 +1616,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 for (i in 0..2) gravity[i] = if (accelAt == 0L) ev.values[i] else gravity[i] + 0.2f * (ev.values[i] - gravity[i])
                 accelAt = now
             }
+            Sensor.TYPE_STEP_DETECTOR -> {
+                tuner.onRealSteps(1, now)
+            }
+            Sensor.TYPE_STEP_COUNTER -> {
+                val total = ev.values[0]
+                if (lastStepCounterTotal.isFinite()) {
+                    val delta = (total - lastStepCounterTotal).toInt()
+                    if (delta > 0) tuner.onRealSteps(delta, now)
+                }
+                lastStepCounterTotal = total
+            }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
-                val ax = ev.values[0]; val ay = ev.values[1]; val az = ev.values[2]
-                val m = sqrt((ax * ax + ay * ay + az * az).toDouble())
-                // Tuned for slow, flat-handed indoor walking (0.95 m/s² vs old 1.6 m/s²).
-                if (!accelHigh && m > 0.95 && now - lastStepAt > 320) {
-                    steps++; lastStepAt = now; accelHigh = true; moveStartAt = 0L
-                    if (bStrength.isFinite() && bDip.isFinite()) { lastSpotB = bStrength; lastSpotDip = bDip }
-                } else if (m < 0.45) {
-                    accelHigh = false
-                    moveStartAt = 0L
-                } else if (m > 0.50) {
-                    // Smooth arm/body glide in a small hotel room accompanied by a field shift.
-                    if (moveStartAt == 0L) moveStartAt = now
-                    val fieldShifted = bStrength.isFinite() && bDip.isFinite() &&
-                        (lastSpotB.isNaN() || abs(bStrength - lastSpotB) > 1.8 || abs(bDip - lastSpotDip) > 2.5)
-                    if (now - moveStartAt >= 350L && fieldShifted && now - lastStepAt > 900L) {
-                        steps++; lastStepAt = now; moveStartAt = 0L
-                        lastSpotB = bStrength; lastSpotDip = bDip
-                    }
+                if (!hasHardwareStepSensor) {
+                    val ax = ev.values[0]; val ay = ev.values[1]; val az = ev.values[2]
+                    val m = sqrt((ax * ax + ay * ay + az * az).toDouble())
+                    val confirmedSteps = stepGate.onLinearAccel(m, now)
+                    if (confirmedSteps > 0) tuner.onRealSteps(confirmedSteps, now)
                 }
             }
             Sensor.TYPE_MAGNETIC_FIELD -> {
@@ -1647,25 +1738,28 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun collectForAverage(d: Double, gh: Double, now: Long) {
-        val fe = fieldError()
-        val spot = if (linSensor != null) steps else 0
+        if (src == Src.SKY || tuner.sunCalibrationActive) return
+        val fe = fieldError() ?: return
+        val activeInterference = quality == Q.BAD ||
+            CompassTuner.earthFieldMatch(fe.first, fe.second) < CompassTuner.MIN_EARTH_FIELD_MATCH
+        if (activeInterference) return
         val committed = tuner.addSample(
             dDeg = d,
             gameHeadingDeg = gh,
-            se = fe?.first ?: Double.NaN,
-            de = fe?.second ?: Double.NaN,
+            se = fe.first,
+            de = fe.second,
             bStrength = bStrength,
             bDip = bDip,
             turnRateDegPerSec = turnRateDegPerSec,
-            calibrated = calibrated() && fe != null,
-            allowSoftDisturbed = method != "strict",
-            spot = spot,
-            nowMs = now
+            calibrated = calibrated(),
+            allowSoftDisturbed = false,
+            nowMs = now,
+            activeInterference = false
         )
         if (!committed) return
         if (method == "strict" || src == Src.GOOD || src == Src.SKY || tuner.isEmpty()) return
         val res = tuner.lastResult
-        val tunedOffset = res.offsetDeg ?: return
+        val tunedOffset = tuner.effectiveRoomBiasDeg() ?: return
         if (res.ready) {
             anchorAt = now
             offset = tunedOffset
@@ -1701,7 +1795,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return if (gh != null && o != null &&
                 Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
                 Reliability.fresh(now, skyAnchorAt, Reliability.SKY_HOLD_MAX_AGE_MS)
-            ) Astro.norm360(gh + o) else null
+            ) Reliability.resolveSkyHeading(gh, o) else null
         }
         if ((geo?.horizontalStrength ?: 0f) < 5000f) return null
         if (!Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) return null
@@ -1767,22 +1861,31 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val res = tuner.lastResult
         val n = spotsSeen()
         val p = res.progressFraction
-        val done = src == Src.AVG || res.ready
+        val done = (src == Src.AVG || res.ready) && n >= CompassTuner.TARGET_SPOTS
+        val fieldCleanNow = quality == Q.GOOD || quality == Q.FAIR
         avgMeter.fraction = if (done) 1f else p.toFloat()
-        avgMeter.barColor = if (done) GREEN else ORANGE
+        val barClr = when {
+            done && fieldCleanNow -> GREEN
+            done -> ORANGE
+            n > 0 -> ORANGE
+            else -> MUTED
+        }
+        avgMeter.barColor = barClr
         avgMeter.invalidate()
         val pct = ((if (done) 1.0 else p) * 100).toInt()
-        avgTv.setTextColor(if (done) GREEN else MUTED)
+        val txtClr = if (done && fieldCleanNow) GREEN else MUTED
+        avgTv.setTextColor(txtClr)
+        setTextIcon(avgTv, startRes = if (done) R.drawable.ic_check else null, tint = txtClr, sizeDp = 16)
         val spreadTxt = if (res.spreadDeg.isFinite()) " · ±${f1(res.spreadDeg)}°" else ""
         avgTv.text = when {
-            done -> t("✓ Auto-tuned room average ($n spots$spreadTxt); shared building bias may remain",
-                      "✓ تم ضبط متوسط الغرفة تلقائيًا ($n أماكن$spreadTxt)؛ قد يبقى انحياز مشترك بالمبنى")
-            tuner.isEmpty() && quality == Q.BAD -> t("Room average: waiting — very strong interference right here. Move slowly.",
-                                                     "متوسط الغرفة: بانتظار قراءة — التشويش قوي جدًا هنا. تحرّك ببطء.")
-            n < CompassTuner.TARGET_SPOTS -> t("Room average $pct% — move slowly to another spot ($n of ${CompassTuner.TARGET_SPOTS} spots)",
-                       "متوسط الغرفة $pct٪ — تحرّك ببطء إلى مكان آخر ($n من ${CompassTuner.TARGET_SPOTS} أماكن)")
-            else -> t("Room average $pct% — refining ($n spots$spreadTxt), try 1 more spot",
-                      "متوسط الغرفة $pct٪ — جارٍ التحسين ($n أماكن$spreadTxt)، جرّب مكانًا آخر")
+            done -> t("Auto-tuned room average ($n spots$spreadTxt); shared building bias may remain",
+                      "تم ضبط متوسط الغرفة تلقائيًا ($n أماكن$spreadTxt)؛ قد يبقى انحياز مشترك بالمبنى")
+            tuner.isEmpty() && quality == Q.BAD -> t("Room average: paused — magnetic interference here. Walk to a clean spot.",
+                                                     "متوسط الغرفة: متوقف مؤقتًا — يوجد تشويش مغناطيسي هنا. انتقل إلى مكان نظيف.")
+            n < CompassTuner.TARGET_SPOTS -> t("Room average $pct% — walk 4+ steps to another clean spot ($n of ${CompassTuner.TARGET_SPOTS} spots)",
+                       "متوسط الغرفة $pct٪ — امشِ ٤ خطوات لمكان نظيف آخر ($n من ${CompassTuner.TARGET_SPOTS} أماكن)")
+            else -> t("Room average $pct% — refining ($n spots$spreadTxt), walk to 1 more clean spot",
+                      "متوسط الغرفة $pct٪ — جارٍ التحسين ($n أماكن$spreadTxt)، انتقل إلى مكان نظيف آخر")
         }
     }
 
@@ -1825,6 +1928,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val side = if (rel >= 0) t("right", "يمين") else t("left", "يسار")
         val bodyName = if (shadowUseMoon) t("Moon", "القمر") else t("Sun", "الشمس")
         turnTv.setTextColor(INK)
+        setTextIcon(turnTv, tint = INK)
         turnTv.text = t("Qibla is $deg° $side of the $bodyName", "القبلة $deg° $side $bodyName")
 
         if (bodyAlt > 0) {
@@ -1839,7 +1943,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 },
                 GOLD, GOLD_SOFT
             )
-            val canLock = gameSensor != null && gameHeading != null &&
+            val canLock = gameSensor != null && (skyGameHeading ?: gameHeading) != null &&
                 Reliability.fresh(SystemClock.elapsedRealtime(), gameAt, Reliability.SENSOR_MAX_AGE_MS)
             skyTuneBtn.visibility = if (canLock) View.VISIBLE else View.GONE
             if (canLock) {
@@ -1872,6 +1976,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (lat.isNaN()) {
             qView.shadowMode = false
             qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.invalidate()
+            setTextIcon(turnTv, tint = INK)
             turnTv.text = t("Finding your location…", "جارٍ تحديد موقعك…")
             setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
                         "شغّل الموقع (GPS) أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
@@ -1942,16 +2047,20 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
         }
 
-        // field meter
+        // Magnetic-field quality meter: strictly reflects 0–100% Earth-field match (green/amber/red)
         val fe = fieldError()
         if (fe != null) {
             val (se, de) = fe
-            val frac = (1.0 - min(1.0, max(se / 0.25, de / 15.0))).toFloat()
-            val pct = (frac * 100).toInt()
-            meter.fraction = frac
-            meter.barColor = when (quality) { Q.GOOD -> GREEN; Q.FAIR -> ORANGE; else -> RED }
+            val match = CompassTuner.earthFieldMatch(se, de)
+            val pct = (match * 100.0).roundToInt()
+            meter.fraction = match.toFloat()
+            meter.barColor = when {
+                quality == Q.GOOD && match >= CompassTuner.MIN_EARTH_FIELD_MATCH -> GREEN
+                quality == Q.FAIR && match >= CompassTuner.MIN_EARTH_FIELD_MATCH -> ORANGE
+                else -> RED
+            }
             meterTv.text = t("Magnetic field check: $pct% match with Earth's field here", "فحص المجال المغناطيسي: تطابق $pct٪ مع مجال الأرض هنا") +
-                if (quality == Q.BAD) t(" — move slowly and watch this bar", " — تحرّك ببطء وراقب هذا الشريط") else ""
+                if (quality == Q.BAD || match < CompassTuner.MIN_EARTH_FIELD_MATCH) t(" — move slowly and watch this bar", " — تحرّك ببطء وراقب هذا الشريط") else ""
         } else {
             meter.fraction = 0f; meter.barColor = MUTED
             meterTv.text = if (magSensor == null) t("This phone has no magnetometer.", "هذا الهاتف لا يحتوي على حسّاس مغناطيسي.")
@@ -1977,9 +2086,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (raw != null) noFixSince = 0L else if (noFixSince == 0L) noFixSince = now
         if (raw == null) {
             qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.ringColor = RING; qView.invalidate()
-            matDial.qiblaRel = null; matDial.invalidate(); matTv.text = t("Finding the direction…", "جارٍ تحديد الاتجاه…")
+            matDial.qiblaRel = null; matDial.invalidate()
+            setTextIcon(matTv, tint = Color.parseColor("#55625C"))
+            matTv.text = t("Finding the direction…", "جارٍ تحديد الاتجاه…")
             smX = Double.NaN
             turnTv.setTextColor(INK)
+            setTextIcon(turnTv, tint = INK)
             aligned = false
             when {
                 !hasValidLocation(now) -> {
@@ -2052,7 +2164,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             matDial.qiblaRel = diff.toFloat()
             matDial.ringColor = Color.parseColor(if (ok) "#1F5C43" else "#1A2420")
             matDial.invalidate()
-            matTv.text = if (ok) t("✓ Facing the Qibla", "✓ متجه إلى القبلة")
+            val matInk = Color.parseColor("#55625C")
+            setTextIcon(matTv, startRes = if (ok) R.drawable.ic_check else null, tint = matInk, sizeDp = 18)
+            matTv.text = if (ok) t("Facing the Qibla", "متجه إلى القبلة")
                          else t("Turn ${abs(diff).toInt()}° ${if (diff > 0) "right" else "left"}", "استدر ${abs(diff).toInt()}° ${if (diff > 0) "يمينًا" else "يسارًا"}")
             val (sunAz, sunAlt) = Astro.sun(nowMs, lat, lon)
             val (moonAz, moonAlt) = Astro.moon(nowMs, lat, lon)
@@ -2061,13 +2175,26 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
             qView.ringColor = when { !trustworthy -> ORANGE; ok -> GREEN; else -> RING }
             qView.invalidate()
-            turnTv.setTextColor(if (ok) GREEN else INK)
+            val turnColor = if (ok) GREEN else INK
+            turnTv.setTextColor(turnColor)
             val deg = abs(diff).toInt()
-            turnTv.text = when {
-                ok -> t("✓ You are facing the Qibla", "✓ أنت متجه إلى القبلة")
-                abs(diff) <= 3.0 -> t("Near the estimated Qibla — verify", "قريب من اتجاه القبلة التقديري — تحقق")
-                diff > 0 -> t("Turn $deg° right ↻", "استدر $deg° يمينًا ↻")
-                else -> t("Turn $deg° left ↺", "استدر $deg° يسارًا ↺")
+            when {
+                ok -> {
+                    turnTv.text = t("You are facing the Qibla", "أنت متجه إلى القبلة")
+                    setTextIcon(turnTv, startRes = R.drawable.ic_check, tint = GREEN, sizeDp = 24)
+                }
+                abs(diff) <= 3.0 -> {
+                    turnTv.text = t("Near the estimated Qibla — verify", "قريب من اتجاه القبلة التقديري — تحقق")
+                    setTextIcon(turnTv, tint = turnColor)
+                }
+                diff > 0 -> {
+                    turnTv.text = t("Turn $deg° right", "استدر $deg° يمينًا")
+                    setTextIcon(turnTv, endRes = R.drawable.ic_turn_right, tint = turnColor, sizeDp = 24)
+                }
+                else -> {
+                    turnTv.text = t("Turn $deg° left", "استدر $deg° يسارًا")
+                    setTextIcon(turnTv, endRes = R.drawable.ic_turn_left, tint = turnColor, sizeDp = 24)
+                }
             }
             guide(diff, trustworthy, now)
             aligned = ok
@@ -2075,10 +2202,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val approx = src == Src.FAIR && gameSensor != null
             val spots = spotsSeen()
             val nearKaaba = Reliability.isNearKaaba(lat, lon)
+            val distM = Astro.distanceKm(lat, lon) * 1000.0
             val gpsErrDeg = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
                 Reliability.bearingUncertaintyDeg(lat, lon, locAcc) else 0.0
-            val gpsNote = if (gpsErrDeg >= 2.0) t(" (GPS uncertainty ±${gpsErrDeg.toInt()}° near Kaaba)",
-                " (دقة GPS ±${gpsErrDeg.toInt()}° قرب الكعبة)") else ""
+            val showGpsErr = locSource == QiblaStore.SOURCE_GPS && locAcc > 0f &&
+                (distM < Reliability.KAABA_CLOSE_RADIUS_M || gpsErrDeg >= 2.0)
+            val errTxt = formatUncertaintyDeg(gpsErrDeg)
+            val gpsNote = if (showGpsErr) t(" (GPS uncertainty $errTxt near Kaaba)",
+                " (دقة GPS $errTxt قرب الكعبة)") else ""
             val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
             val trimNote = if (!isSky && deviceTrimDeg != 0.0) {
@@ -2087,11 +2218,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             } else ""
             when {
                 kaabaTestMode -> {
-                    val distM = (Astro.distanceKm(lat, lon) * 1000.0).toInt()
-                    val errDeg = gpsErrDeg.toInt()
+                    val distInt = distM.roundToInt()
                     setStatus(
-                        t("🧪 Kaaba test mode — ~${distM} m from Kaaba · bearing may vary by ±${errDeg}°$yawNote$trimNote",
-                          "🧪 وضع اختبار الكعبة — على بُعد ~${distM} م من الكعبة · قد يختلف الاتجاه ±${errDeg}°$yawNote$trimNote"),
+                        t("🧪 Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote",
+                          "🧪 وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote"),
                         ORANGE, ORANGE_SOFT
                     )
                 }
@@ -2116,8 +2246,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         gpsNote + yawNote + trimNote,
                         ORANGE, ORANGE_SOFT)
                 }
-                approx -> setStatus(t("Approximate. Move slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
-                                      "تقريبي. تحرّك ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
+                approx -> setStatus(t("Approximate. Walk slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
+                                      "تقريبي. امشِ ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote, ORANGE, ORANGE_SOFT)
                 src == Src.AVG -> {
                     val spreadTxt = if (tunedRes.spreadDeg.isFinite()) " (±${f1(tunedRes.spreadDeg)}°)" else ""
                     setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote$trimNote",

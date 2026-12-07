@@ -4,21 +4,76 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.ln
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
+ * Fallback rhythmic walking-cadence step detector used ONLY when hardware
+ * `TYPE_STEP_DETECTOR` / `TYPE_STEP_COUNTER` is unavailable.
+ *
+ * Rejects stationary jitter, hand tremor, and isolated single bumps by requiring
+ * alternating peak (>= 1.65 m/s²) and valley (<= 0.65 m/s²) cycles at human walking
+ * cadence (320–1200 ms) with at least 2 consecutive cadence-valid peaks before emitting steps.
+ */
+class StepEnergyGate {
+    companion object {
+        const val PEAK_THRESHOLD_MS2 = 1.65
+        const val VALLEY_THRESHOLD_MS2 = 0.65
+        const val MIN_STEP_INTERVAL_MS = 320L
+        const val MAX_STEP_INTERVAL_MS = 1_200L
+    }
+
+    private var inPeak = false
+    private var lastPeakAt = 0L
+    private var boutPeaks = 0
+
+    fun reset() {
+        inPeak = false
+        lastPeakAt = 0L
+        boutPeaks = 0
+    }
+
+    /** Feeds linear acceleration magnitude [accelMagMs2] at [nowMs]. Returns confirmed real steps (0, 1, or 2). */
+    fun onLinearAccel(accelMagMs2: Double, nowMs: Long): Int {
+        if (!accelMagMs2.isFinite() || accelMagMs2 < 0.0) return 0
+        if (!inPeak && accelMagMs2 >= PEAK_THRESHOLD_MS2) {
+            inPeak = true
+            val dt = if (lastPeakAt == 0L) Long.MAX_VALUE else nowMs - lastPeakAt
+            if (dt < MIN_STEP_INTERVAL_MS) return 0
+            lastPeakAt = nowMs
+            return if (dt in MIN_STEP_INTERVAL_MS..MAX_STEP_INTERVAL_MS) {
+                boutPeaks++
+                when (boutPeaks) {
+                    2 -> 2 // First confirmed walking bout: emit both steps
+                    else -> if (boutPeaks > 2) 1 else 0
+                }
+            } else {
+                // Start of a new potential walking bout; wait for a second rhythmic step before emitting
+                boutPeaks = 1
+                0
+            }
+        } else if (inPeak && accelMagMs2 <= VALLEY_THRESHOLD_MS2) {
+            inPeak = false
+        }
+        return 0
+    }
+}
+
+/**
  * Pure-Kotlin automatic indoor compass fine-tuning engine.
  *
  * Combines:
  * 1. Stillness-weighted sampling (downweights readings during fast turns where ROTATION_VECTOR lags).
- * 2. Adaptive indoor field-quality weighting (clean spots dominate; soft-disturbed hotel rooms can
- *    still progress instead of stalling at 0%).
- * 3. Yaw-sector hard-iron bias cancellation & detection (when turning across >= 120°, opposing yaw
+ * 2. Strict magnetic quality gate (>= 65% Earth-field match; distorted/interfered readings are strictly rejected).
+ * 3. Strict physical movement gate (requires >= 4 real steps + minimum dwell/cooldown to advance spots;
+ *    standing still never advances past 1 spot and never locks a multi-spot room average).
+ * 4. Strict Sun Calibration precedence (completely disabled and zeroed while Sun/Sky calibration is active).
+ * 5. Yaw-sector hard-iron bias cancellation & detection (when turning across >= 120°, opposing yaw
  *    sectors cancel first-order phone-body/case hard-iron bias and flag > 8° sinusoidal wobble).
- * 4. Robust Huber-IRLS circular consensus across spots (automatically rejects single outlier spots
+ * 6. Robust Huber-IRLS circular consensus across spots (automatically rejects single outlier spots
  *    near steel furniture/rebar).
  */
 class CompassTuner {
@@ -28,6 +83,9 @@ class CompassTuner {
         const val BUCKET_MAX_AGE_MS = 90_000L
         const val MAX_BUCKETS = 48
         const val TARGET_SPOTS = 3
+        const val MIN_STEPS_PER_SPOT = 4
+        const val MIN_SPOT_COOLDOWN_MS = 3_000L
+        const val MIN_EARTH_FIELD_MATCH = 0.65
         const val READY_STD_ERR_3_SPOTS = 4.5
         const val READY_STD_ERR_4_PLUS = 5.5
         const val HUBER_DELTA_DEG = 6.0
@@ -35,14 +93,20 @@ class CompassTuner {
         const val YAW_BIAS_SWING_DEG = 8.0
         const val MIN_SAMPLES_PER_BUCKET = 3
 
-        fun fieldWeight(se: Double, de: Double, allowSoftDisturbed: Boolean): Double {
+        /** Earth magnetic field match fraction in [0.0, 1.0] from fractional strength error [se] and dip error [de] (deg). */
+        fun earthFieldMatch(se: Double, de: Double): Double {
             if (!se.isFinite() || !de.isFinite() || se < 0.0 || de < 0.0) return 0.0
+            return (1.0 - min(1.0, max(se / 0.25, de / 15.0))).coerceIn(0.0, 1.0)
+        }
+
+        fun fieldWeight(se: Double, de: Double, allowSoftDisturbed: Boolean = false): Double {
+            if (!se.isFinite() || !de.isFinite() || se < 0.0 || de < 0.0) return 0.0
+            if (earthFieldMatch(se, de) < MIN_EARTH_FIELD_MATCH) return 0.0
             val s2 = (se / 0.07) * (se / 0.07)
             val d2 = (de / 4.0) * (de / 4.0)
             return when {
                 se < 0.07 && de < 4.0 -> 1.0 / (s2 + d2 + 0.15)
                 se < 0.15 && de < 8.0 -> 0.6 / (s2 + d2 + 0.25)
-                allowSoftDisturbed && se < 0.25 && de < 14.0 -> 0.12 / (s2 + d2 + 0.6)
                 else -> 0.0
             }
         }
@@ -98,14 +162,64 @@ class CompassTuner {
     private var accYawSin = 0.0
     private var bucketStart = 0L
 
+    var currentSpot: Int = 0
+        private set
+    var stepsSinceLastSpot: Int = 0
+        private set
+    private var lastSpotAdvanceMs: Long = 0L
+    private var currentSpotHasBucket: Boolean = false
+    var sunCalibrationActive: Boolean = false
+        private set
+
     var lastResult: Result = Result()
         private set
 
     fun reset() {
+        sunCalibrationActive = false
+        clearRoomData()
+    }
+
+    private fun clearRoomData() {
         buckets.clear()
         clearAccumulator()
         bucketStart = 0L
+        currentSpot = 0
+        stepsSinceLastSpot = 0
+        lastSpotAdvanceMs = 0L
+        currentSpotHasBucket = false
         lastResult = Result()
+    }
+
+    /**
+     * Enforces strict Sun Calibration precedence: activating Sun/Sky calibration immediately
+     * disables room averaging and zeroes out any cached room bias and spot history.
+     */
+    fun setSunCalibrationActive(active: Boolean) {
+        sunCalibrationActive = active
+        if (active) clearRoomData()
+    }
+
+    /** Active room-average bias in degrees, or null whenever Sun Calibration is active or unavailable. */
+    fun effectiveRoomBiasDeg(): Double? = if (sunCalibrationActive) null else lastResult.offsetDeg
+
+    /**
+     * Records real physical steps from `TYPE_STEP_DETECTOR`, `TYPE_STEP_COUNTER`, or `StepEnergyGate`.
+     * Advances [currentSpot] ONLY when at least [MIN_STEPS_PER_SPOT] real steps have occurred since the
+     * previous spot, at least one valid bucket was recorded at the current spot, AND at least
+     * [MIN_SPOT_COOLDOWN_MS] has elapsed since the previous spot was established.
+     */
+    fun onRealSteps(stepDelta: Int, nowMs: Long): Boolean {
+        if (sunCalibrationActive || stepDelta <= 0) return false
+        stepsSinceLastSpot += stepDelta
+        val cooldownMet = lastSpotAdvanceMs == 0L || nowMs - lastSpotAdvanceMs >= MIN_SPOT_COOLDOWN_MS
+        if (currentSpotHasBucket && stepsSinceLastSpot >= MIN_STEPS_PER_SPOT && cooldownMet) {
+            currentSpot++
+            stepsSinceLastSpot = 0
+            lastSpotAdvanceMs = nowMs
+            currentSpotHasBucket = false
+            return true
+        }
+        return false
     }
 
     private fun clearAccumulator() {
@@ -138,11 +252,14 @@ class CompassTuner {
         bDip: Double,
         turnRateDegPerSec: Double,
         calibrated: Boolean,
-        allowSoftDisturbed: Boolean,
-        spot: Int,
-        nowMs: Long
+        allowSoftDisturbed: Boolean = false,
+        spot: Int = currentSpot,
+        nowMs: Long,
+        activeInterference: Boolean = false
     ): Boolean {
-        if (calibrated && dDeg.isFinite() && gameHeadingDeg.isFinite()) {
+        if (sunCalibrationActive) return false
+
+        if (calibrated && !activeInterference && dDeg.isFinite() && gameHeadingDeg.isFinite()) {
             val fw = fieldWeight(se, de, allowSoftDisturbed)
             if (fw > 0.0) {
                 val w = fw * stillnessWeight(turnRateDegPerSec)
@@ -186,6 +303,8 @@ class CompassTuner {
                         atMs = nowMs
                     )
                 )
+                currentSpotHasBucket = true
+                if (lastSpotAdvanceMs == 0L) lastSpotAdvanceMs = nowMs
             }
         }
         clearAccumulator()
