@@ -9,9 +9,28 @@ object Reliability {
     const val HOLD_MAX_AGE_MS = 30_000L
     const val SKY_HOLD_MAX_AGE_MS = 120_000L
     const val MAX_DEVICE_TRIM_DEG = 20.0
+    const val KAABA_CLOSE_RADIUS_M = 250.0
 
     /** East declination is positive: true azimuth = magnetic azimuth + declination. */
     fun trueHeading(magnetic: Double, declination: Double) = Astro.norm360(magnetic + declination)
+
+    /**
+     * Anchors Sun/Moon calibration directly against True celestial azimuth and fused/gyro heading.
+     * Applies ZERO magnetic declination because [bodyTrueAzimuthDeg] is already referenced to True North.
+     */
+    fun skyCalibrationOffset(bodyTrueAzimuthDeg: Double, gyroHeadingDeg: Double): Double? {
+        if (!bodyTrueAzimuthDeg.isFinite() || !gyroHeadingDeg.isFinite()) return null
+        return Astro.norm180(bodyTrueAzimuthDeg - gyroHeadingDeg)
+    }
+
+    /**
+     * Resolves the active true heading during Sun/Moon calibration directly from the gyro heading
+     * and the locked sky offset (strictly bypassing magnetometer declination and roomBias).
+     */
+    fun resolveSkyHeading(gyroHeadingDeg: Double, skyOffsetDeg: Double): Double {
+        if (!gyroHeadingDeg.isFinite() || !skyOffsetDeg.isFinite()) return Double.NaN
+        return Astro.norm360(gyroHeadingDeg + skyOffsetDeg)
+    }
 
     /** Applies a clamped device azimuth trim (±MAX_DEVICE_TRIM_DEG) to a true-north heading. */
     fun applyDeviceTrim(trueHeadingDeg: Double, trimDeg: Double): Double {
@@ -65,6 +84,23 @@ object Reliability {
         return Astro.norm360(Math.toDegrees(atan2(east, north)))
     }
 
+    /**
+     * 3D tilt-compensated azimuth of the screen top edge projected onto the horizontal East-North plane.
+     * Used when aiming the phone upward toward the Sun or Moon (supports tilt up to ~75° while
+     * rejecting face-down orientations and near-zenith gimbal lock).
+     */
+    fun tiltedHeading(r: FloatArray, displayRotation: Int): Double? {
+        if (r.size < 9 || r.any { !it.isFinite() } || r[8] < -0.1f) return null
+        val (east, north) = when (displayRotation) {
+            1 -> -r[0].toDouble() to -r[3].toDouble()
+            2 -> -r[1].toDouble() to -r[4].toDouble()
+            3 -> r[0].toDouble() to r[3].toDouble()
+            else -> r[1].toDouble() to r[4].toDouble()
+        }
+        if (hypot(east, north) < 0.25) return null
+        return Astro.norm360(Math.toDegrees(atan2(east, north)))
+    }
+
     /** Location error can dominate direction near the destination or its antipode. */
     fun directionDefined(lat: Double, lon: Double, accuracyM: Float): Boolean {
         if (!coordinates(lat, lon) || abs(lat) >= 89.9) return false
@@ -78,7 +114,14 @@ object Reliability {
         if (!coordinates(lat, lon) || !accuracyM.isFinite() || accuracyM <= 0f) return 0.0
         val distanceM = Astro.distanceKm(lat, lon) * 1000.0
         if (!distanceM.isFinite() || distanceM <= 0.0) return 180.0
-        return Math.toDegrees(asin((accuracyM / distanceM).coerceIn(0.0, 1.0)))
+        return bearingUncertaintyDeg(accuracyM.toDouble(), distanceM)
+    }
+
+    /** Dynamic GPS angular uncertainty: atan2(accuracyMeters, distanceMeters) in degrees, clamped to [0°, 180°]. */
+    fun bearingUncertaintyDeg(accuracyMeters: Double, distanceMeters: Double): Double {
+        if (!accuracyMeters.isFinite() || accuracyMeters <= 0.0) return 0.0
+        if (!distanceMeters.isFinite() || distanceMeters <= 0.0) return 180.0
+        return Math.toDegrees(atan2(accuracyMeters, distanceMeters)).coerceIn(0.0, 180.0)
     }
 
     /** True when close enough to the Kaaba that coarse/city location causes large bearing errors. */

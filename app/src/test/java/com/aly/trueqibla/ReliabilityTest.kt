@@ -167,4 +167,76 @@ class ReliabilityTest {
         assertEquals(0.0, Reliability.normalizeDeviceTrim(Double.NaN), 1e-9)
         assertEquals(0.0, Reliability.normalizeDeviceTrim(Double.POSITIVE_INFINITY), 1e-9)
     }
+
+    @Test fun makkahSolarAzimuthVectorsAndZeroDeclinationSkyCalibration() {
+        // Makkah (Kaaba): lat = 21.422487, lon = 39.826206 (UTC+3; solar noon ~09:20 UTC in Dec)
+        val dec21MorningUtc = java.time.Instant.parse("2025-12-21T06:00:00Z").toEpochMilli()
+        val dec21NoonUtc = java.time.Instant.parse("2025-12-21T09:19:00Z").toEpochMilli()
+        val dec21AfternoonUtc = java.time.Instant.parse("2025-12-21T12:30:00Z").toEpochMilli()
+
+        val (amAz, amAlt) = Astro.sun(dec21MorningUtc, Astro.KAABA_LAT, Astro.KAABA_LON)
+        assertTrue("Makkah Dec morning sun should be ESE (115°..140°), got $amAz", amAz in 115.0..140.0)
+        assertTrue("Makkah Dec morning sun altitude should be > 20°, got $amAlt", amAlt > 20.0)
+
+        val (noonAz, noonAlt) = Astro.sun(dec21NoonUtc, Astro.KAABA_LAT, Astro.KAABA_LON)
+        assertTrue("Makkah Dec solar noon should be due South (~180°), got $noonAz", abs(Astro.norm180(noonAz - 180.0)) < 2.0)
+        assertTrue("Makkah Dec solstice noon altitude should be ~45.1°, got $noonAlt", abs(noonAlt - 45.14) < 0.6)
+
+        val (pmAz, pmAlt) = Astro.sun(dec21AfternoonUtc, Astro.KAABA_LAT, Astro.KAABA_LON)
+        assertTrue("Makkah Dec afternoon sun should be WSW (220°..245°), got $pmAz", pmAz in 220.0..245.0)
+        assertTrue("Makkah Dec afternoon sun altitude should be > 20°, got $pmAlt", pmAlt > 20.0)
+
+        // Declination applied ONCE for magnetometer (Makkah East declination ~ +4.3°):
+        val magReading = 175.7
+        val makkahDeclinationEast = 4.3
+        assertEquals(180.0, Reliability.trueHeading(magReading, makkahDeclinationEast), 1e-9)
+
+        // Sky calibration anchors directly against True Sun Azimuth with ZERO declination applied:
+        val gyroHeading = 112.0
+        val skyOffset = Reliability.skyCalibrationOffset(noonAz, gyroHeading)!!
+        val resolved = Reliability.resolveSkyHeading(gyroHeading, skyOffset)
+        assertEquals(noonAz, resolved, 1e-9)
+        // Turning 30° clockwise on gyro must advance resolved heading by exactly 30° (no declination shift)
+        assertEquals(Astro.norm360(noonAz + 30.0), Reliability.resolveSkyHeading(gyroHeading + 30.0, skyOffset), 1e-9)
+    }
+
+    @Test fun tiltedHeadingSupports3dAimingTowardSun() {
+        // Construct a 3D rotation matrix for azimuth = 135° (SE) pitched upward by 60° toward the Sun
+        val az = Math.toRadians(135.0)
+        val pitch = Math.toRadians(60.0)
+        val sA = sin(az); val cA = cos(az)
+        val sP = sin(pitch); val cP = cos(pitch)
+        // Device +X (right) = (cos(az), -sin(az), 0)
+        // Device +Y (top edge aimed up at sun) = (sin(az)*cos(pitch), cos(az)*cos(pitch), sin(pitch))
+        // Device +Z (screen normal) = (-sin(az)*sin(pitch), -cos(az)*sin(pitch), cos(pitch))
+        val r = floatArrayOf(
+            cA.toFloat(), (sA * cP).toFloat(), (-sA * sP).toFloat(),
+            (-sA).toFloat(), (cA * cP).toFloat(), (-cA * sP).toFloat(),
+            0f, sP.toFloat(), cP.toFloat()
+        )
+        // Flat heading rejects 60° pitch (r[8] = 0.5 < 0.7071), while tiltedHeading recovers exact 135°
+        assertNull(Reliability.heading(r, 0))
+        val tilted = Reliability.tiltedHeading(r, 0)
+        assertNotNull(tilted)
+        assertEquals(135.0, tilted!!, 1e-4)
+    }
+
+    @Test fun dynamicGpsProximityUncertaintyAt50m100mAnd1000m() {
+        // Exact atan2(accuracyMeters, distanceMeters) verification
+        assertEquals(Math.toDegrees(atan2(10.0, 50.0)), Reliability.bearingUncertaintyDeg(10.0, 50.0), 1e-9)
+        assertEquals(Math.toDegrees(atan2(10.0, 100.0)), Reliability.bearingUncertaintyDeg(10.0, 100.0), 1e-9)
+        assertEquals(Math.toDegrees(atan2(10.0, 1000.0)), Reliability.bearingUncertaintyDeg(10.0, 1000.0), 1e-9)
+        assertEquals(45.0, Reliability.bearingUncertaintyDeg(50.0, 50.0), 1e-9)
+        assertEquals(180.0, Reliability.bearingUncertaintyDeg(10.0, 0.0), 1e-9)
+
+        // Great-circle coordinate checks at ~50m, ~100m, ~1000m north of Kaaba with 10m GPS accuracy
+        val degPerMeter = 1.0 / 111_195.0
+        val err50m = Reliability.bearingUncertaintyDeg(Astro.KAABA_LAT + 50.0 * degPerMeter, Astro.KAABA_LON, 10f)
+        val err100m = Reliability.bearingUncertaintyDeg(Astro.KAABA_LAT + 100.0 * degPerMeter, Astro.KAABA_LON, 10f)
+        val err1000m = Reliability.bearingUncertaintyDeg(Astro.KAABA_LAT + 1000.0 * degPerMeter, Astro.KAABA_LON, 10f)
+
+        assertTrue("10m accuracy at 50m should be ~11.3°, got $err50m", abs(err50m - 11.31) < 0.3)
+        assertTrue("10m accuracy at 100m should be ~5.7°, got $err100m", abs(err100m - 5.71) < 0.2)
+        assertTrue("10m accuracy at 1000m should be ~0.57°, got $err1000m", abs(err1000m - 0.573) < 0.05)
+    }
 }
