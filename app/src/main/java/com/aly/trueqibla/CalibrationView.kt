@@ -146,8 +146,9 @@ class CalibrationView(context: Context) : View(context) {
         text.textSize = 11.5f * d
         val measTxt = if (measuredUt.isFinite()) String.format(Locale.US, "%.1f µT", measuredUt) else "—"
         val expTxt = if (expectedUt.isFinite()) String.format(Locale.US, "%.1f µT", expectedUt) else "—"
+        val dipLabel = if (arabic) "زاوية الميل" else "Dip"
         val dipTxt = if (measuredDip.isFinite() && expectedDip.isFinite())
-            String.format(Locale.US, " · Dip %.0f°/%.0f°", measuredDip, expectedDip) else ""
+            String.format(Locale.US, " · $dipLabel %.0f°/%.0f°", measuredDip, expectedDip) else ""
         c.drawText(
             if (arabic) "المقاس: $measTxt | المتوقع: $expTxt$dipTxt"
             else "Measured: $measTxt | Expected: $expTxt$dipTxt",

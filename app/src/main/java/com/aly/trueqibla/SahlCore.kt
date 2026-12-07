@@ -10,7 +10,6 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.net.Uri
 import android.os.Bundle
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -73,23 +72,51 @@ object SahlCore {
         }
 }
 
-/** Plain crash-report screen (no app UI code, so it cannot crash itself). */
+/** Plain crash-report screen styled with Sahl tokens (minimal dependencies so it cannot crash itself). */
 class SahlCrashActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val log = intent.getStringExtra("log") ?: "No report"
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 24, 40, 40) }
+        val ar = try { SahlUi.isArabic(this) } catch (_: Exception) {
+            resources.configuration.locales[0].language == "ar"
+        }
+        val p = try { SahlUi.palette(this) } catch (_: Exception) { SahlUi.Palette(true) }
+        fun t(en: String, arabic: String) = if (ar) arabic else en
+        val dp = { v: Int -> SahlUi.dp(this, v) }
+        val log = intent.getStringExtra("log") ?: t("No report", "لا يوجد تقرير")
+
+        window.decorView.setBackgroundColor(p.bg)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.bg)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+            layoutDirection = if (ar) android.view.View.LAYOUT_DIRECTION_RTL else android.view.View.LAYOUT_DIRECTION_LTR
+        }
         SahlCore.applySafeInsets(box)
-        box.addView(TextView(this).apply { text = "Sahl crash report"; textSize = 22f })
-        box.addView(Button(this).apply {
-            text = "Copy report"
-            setOnClickListener {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", log))
-                Toast.makeText(this@SahlCrashActivity, "Copied", Toast.LENGTH_SHORT).show()
-            }
-        })
-        box.addView(ScrollView(this).apply { addView(TextView(this@SahlCrashActivity).apply { text = log; textSize = 11f; setTextIsSelectable(true) }) },
-            LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(SahlUi.label(this, t("Sahl crash report", "تقرير أعطال سهل"), p, 22f, bold = true))
+        box.addView(
+            SahlUi.pillButton(this, t("Copy report", "نسخ التقرير"), primary = true, p = p) {
+                getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("crash", log))
+                Toast.makeText(this@SahlCrashActivity, t("Copied", "تم النسخ"), Toast.LENGTH_SHORT).show()
+            },
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12); bottomMargin = dp(12) }
+        )
+        val logView = TextView(this).apply {
+            text = log
+            textSize = 11.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(p.ink)
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutDirection = android.view.View.LAYOUT_DIRECTION_LTR
+        }
+        val scroll = ScrollView(this).apply {
+            background = SahlUi.shape(p.surface, dp(14), dp(1), p.ring)
+            addView(logView)
+        }
+        box.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(box)
     }
 }

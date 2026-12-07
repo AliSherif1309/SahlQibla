@@ -51,7 +51,7 @@ object SahlUnionApps {
         val pm = c.packageManager
         val d = c.resources.displayMetrics.density
         fun px(v: Int) = (v * d).toInt()
-        val ar = c.resources.configuration.locales[0].language == "ar"
+        val ar = SahlUi.isArabic(c)
 
         val row = LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -96,12 +96,11 @@ object SahlUnionApps {
                         cornerRadius = px(12).toFloat()
                         setStroke(px(1), 0xFFD4AF37.toInt())
                     }
-                    addView(TextView(c).apply {
-                        text = "⬇"
-                        textSize = 17f
-                        setTextColor(0xFFF5C84C.toInt())
-                        gravity = Gravity.CENTER
-                    }, FrameLayout.LayoutParams(-1, -1))
+                    addView(ImageView(c).apply {
+                        setImageResource(R.drawable.ic_download)
+                        setColorFilter(0xFFF5C84C.toInt())
+                        contentDescription = if (ar) "تنزيل ${app.ar}" else "Download ${app.en}"
+                    }, FrameLayout.LayoutParams(px(24), px(24), Gravity.CENTER))
                 }
                 item.addView(badge, LinearLayout.LayoutParams(px(44), px(44)))
             }

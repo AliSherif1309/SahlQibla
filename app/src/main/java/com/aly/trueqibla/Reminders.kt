@@ -57,7 +57,7 @@ object Reminders {
         nm.createNotificationChannel(SahlCore.chimeChannel(ctx, CHANNEL,
             if (ar) "الشمس فوق الكعبة" else "Sun over the Kaaba", NotificationManager.IMPORTANCE_DEFAULT))
         val time = DateTimeFormatter.ofPattern("HH:mm", Locale.US).format(Instant.ofEpochMilli(ev).atZone(ZoneId.systemDefault()))
-        val title = if (ar) "☀️ الشمس فوق الكعبة" else "☀️ Sun over the Kaaba"
+        val title = if (ar) "الشمس فوق الكعبة" else "Sun over the Kaaba"
         val text = when {
             kind == "eve" && ar -> "غدًا الساعة $time تكون الشمس فوق الكعبة مباشرة، وكل ظل يشير بعكس اتجاه القبلة تمامًا. فرصة للتحقق من القبلة."
             kind == "eve" -> "Tomorrow at $time the sun is directly over the Kaaba: every shadow points exactly away from the Qibla. A perfect natural check."

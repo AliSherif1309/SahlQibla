@@ -32,6 +32,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -39,12 +40,14 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import com.aly.trueqibla.CompassLockEngine.FieldQuality as Q
-import com.aly.typography.ArabicDialogBuilder
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -187,6 +190,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var matDial: QiblaView
     private lateinit var matTv: TextView
     private var matMode = false
+    private lateinit var tools: QiblaToolsHub
+    private var backCallback: OnBackInvokedCallback? = null
+    private var backRegistered = false
+    private var kaabaTestPending = false
+    private var kaabaTestRestore = false
     private lateinit var updates: AppUpdates
     private var updateButton: TextView? = null
 
@@ -274,6 +282,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         sm = getSystemService(SENSOR_SERVICE) as SensorManager
         updates = AppUpdates(this, ar).apply { onChanged = { updateButton?.text = this.label } }
+        tools = QiblaToolsHub(this) {
+            Reminders.scheduleNext(this)
+            QiblaStore.notifyUpdated(this)
+            recreate()
+        }
         lm = getSystemService(LOCATION_SERVICE) as LocationManager
         gameSensor = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         rotSensor = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -352,14 +365,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         // Mode toggle bar: Compass vs Magnet-Free Sun/Moon Shadow Mode
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         modeCompassBtn = TextView(this).apply {
-            text = t("🧭 Compass", "🧭 البوصلة")
+            text = t("Compass", "البوصلة")
             textSize = 13.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
             setPadding(dp(10), dp(9), dp(10), dp(9))
             isClickable = true
             setOnClickListener { setShadowMode(false) }
         }
         modeShadowBtn = TextView(this).apply {
-            text = t("☀️ Sun & Moon", "☀️ الشمس والقمر")
+            text = t("Sun & Moon", "الشمس والقمر")
             textSize = 13.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
             setPadding(dp(10), dp(9), dp(10), dp(9))
             isClickable = true
@@ -375,14 +388,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             visibility = View.GONE
         }
         shadowSunBtn = TextView(this).apply {
-            text = t("☀️ Align with Sun / Shadow", "☀️ محاذاة الشمس / الظل")
+            text = t("Align with Sun / Shadow", "محاذاة الشمس / الظل")
             textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
             setPadding(dp(8), dp(7), dp(8), dp(7))
             isClickable = true
             setOnClickListener { shadowUseMoon = false; updateModeButtons(); render() }
         }
         shadowMoonBtn = TextView(this).apply {
-            text = t("🌙 Align with Moon", "🌙 محاذاة القمر")
+            text = t("Align with Moon", "محاذاة القمر")
             textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
             setPadding(dp(8), dp(7), dp(8), dp(7))
             isClickable = true
@@ -401,6 +414,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(12).toFloat()
             }
             visibility = View.GONE
+            setTextIcon(this, startRes = R.drawable.ic_sun, tint = GOLD, sizeDp = 22)
         }
         root.addView(sunCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
 
@@ -433,6 +447,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             visibility = View.GONE
             isClickable = true
+            setTextIcon(this, startRes = R.drawable.ic_target, tint = GREEN, sizeDp = 18)
             setOnClickListener { lockFromSkyBody() }
         }
         root.addView(skyTuneBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
@@ -556,10 +571,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             addView(matOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         setContentView(frameRoot)
-        applyScrollableWindowInsets(frameRoot, scroll)
+        applyScrollableWindowInsets(frameRoot, scroll, matOverlay)
         applySystemBarAppearance()
 
+        if (savedInstanceState != null) {
+            shadowMode = savedInstanceState.getBoolean("shadowMode", false)
+            shadowUseMoon = savedInstanceState.getBoolean("shadowUseMoon", false)
+            calibExpanded = savedInstanceState.getBoolean("calibExpanded", false)
+            kaabaTestRestore = savedInstanceState.getBoolean("kaabaTestMode", false)
+            shadowBodyBar.visibility = if (shadowMode) View.VISIBLE else View.GONE
+            updateModeButtons()
+            calibView.visibility = if (calibExpanded) View.VISIBLE else View.GONE
+            updateCalibHeader()
+            if (savedInstanceState.getBoolean("matMode", false)) setMatMode(true)
+        }
         if (savedInstanceState?.getBoolean("settingsOpen", false) == true) showSettings(true)
+        updateBackCallback()
 
         // Restore saved city/last known position immediately, or fall back to SahlAdhan Union location off the UI thread
         val snap = QiblaStore.load(this)
@@ -590,7 +617,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
     }
 
-    private fun applyScrollableWindowInsets(container: View, scrollable: ScrollView) {
+    private fun applyScrollableWindowInsets(container: View, scrollable: ScrollView, overlay: View) {
         val baseBottom = dp(24)
         container.setOnApplyWindowInsetsListener { v, insets ->
             val (il, it, ir, ib) = if (Build.VERSION.SDK_INT >= 30) {
@@ -610,6 +637,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             v.setPadding(il, it, ir, 0)
             scrollable.setPadding(0, 0, 0, baseBottom + ib)
+            overlay.setPadding(0, 0, 0, ib)
             insets
         }
         container.requestApplyInsets()
@@ -635,7 +663,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun updateVoiceButton() {
-        voiceBtn.text = if (ttsOn) "🔊" else "🔇"
+        voiceBtn.text = ""
+        voiceBtn.contentDescription = t("Voice guidance", "التوجيه الصوتي")
+        setTextIcon(voiceBtn, startRes = if (ttsOn) R.drawable.ic_volume_on else R.drawable.ic_volume_off,
+            tint = if (ttsOn) GREEN else MUTED, sizeDp = 20)
+        voiceBtn.compoundDrawablePadding = 0
         voiceBtn.setTextColor(if (ttsOn) GREEN else MUTED)
         voiceBtn.background = GradientDrawable().apply {
             setColor(if (ttsOn) GREEN_SOFT else Color.TRANSPARENT)
@@ -654,6 +686,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun updateModeButtons() {
         val cSel = !shadowMode
         modeCompassBtn.setTextColor(if (cSel) GREEN else MUTED)
+        setTextIcon(modeCompassBtn, startRes = R.drawable.ic_compass, tint = if (cSel) GREEN else MUTED, sizeDp = 18)
+        setTextIcon(modeShadowBtn, startRes = R.drawable.ic_sun, tint = if (!cSel) GOLD else MUTED, sizeDp = 18)
         modeCompassBtn.background = GradientDrawable().apply {
             setColor(if (cSel) GREEN_SOFT else Color.TRANSPARENT)
             setStroke(dp(1), if (cSel) GREEN else RING)
@@ -667,6 +701,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         val sSel = !shadowUseMoon
         shadowSunBtn.setTextColor(if (sSel) GOLD else MUTED)
+        setTextIcon(shadowSunBtn, startRes = R.drawable.ic_sun, tint = if (sSel) GOLD else MUTED, sizeDp = 16)
+        setTextIcon(shadowMoonBtn, startRes = R.drawable.ic_moon, tint = if (!sSel) GOLD else MUTED, sizeDp = 16)
         shadowSunBtn.background = GradientDrawable().apply {
             setColor(if (sSel) GOLD_SOFT else Color.TRANSPARENT)
             setStroke(dp(1), if (sSel) GOLD else RING)
@@ -705,24 +741,32 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val isSahlAdhan = !lat.isNaN() && locSource == QiblaStore.SOURCE_SAHL_ADHAN && !nearKaaba
         val isUpdatingGps = locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot
         val text = when {
-            lat.isNaN() -> t("📍 Choose City / Enable GPS", "📍 اختر مدينة / فعّل GPS")
-            isUpdatingGps -> t("📍 Updating location…", "📍 جاري تحديث الموقع…") +
+            lat.isNaN() -> t("Choose City / Enable GPS", "اختر مدينة / فعّل GPS")
+            isUpdatingGps -> t("Updating location…", "جاري تحديث الموقع…") +
                 (if (locLabel.isNotBlank()) " · $locLabel" else "")
-            locSource == QiblaStore.SOURCE_GPS -> t("📍 Live GPS", "📍 GPS مباشر") +
+            locSource == QiblaStore.SOURCE_GPS -> t("Live GPS", "GPS مباشر") +
                 (if (locLabel.isNotBlank()) " · $locLabel" else "") + errSuffix
             nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) ->
-                t("⚠ Tap for Live GPS (near Kaaba: ", "⚠ اضغط لتفعيل GPS المباشر (قريب من الكعبة: ") + locLabel + ")"
-            locSource == QiblaStore.SOURCE_CITY -> t("🏙️ Saved City: ", "🏙️ مدينة محفوظة: ") + locLabel
+                t("Tap for Live GPS (near Kaaba: ", "اضغط لتفعيل GPS المباشر (قريب من الكعبة: ") + locLabel + ")"
+            locSource == QiblaStore.SOURCE_CITY -> t("Saved City: ", "مدينة محفوظة: ") + locLabel
             locSource == QiblaStore.SOURCE_SAHL_ADHAN -> t("Sahl Adhan: ", "سهل للأذان: ") + locLabel
-            locSource == QiblaStore.SOURCE_MANUAL -> t("📍 Manual: ", "📍 يدوي: ") + locLabel
-            else -> t("📍 Saved: ", "📍 محفوظ: ") + locLabel
+            locSource == QiblaStore.SOURCE_MANUAL -> t("Manual: ", "يدوي: ") + locLabel
+            else -> t("Saved: ", "محفوظ: ") + locLabel
+        }
+        val badgeIcon = when {
+            lat.isNaN() || isUpdatingGps || locSource == QiblaStore.SOURCE_GPS -> R.drawable.ic_location
+            nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) -> R.drawable.ic_warning
+            locSource == QiblaStore.SOURCE_CITY -> R.drawable.ic_city
+            isSahlAdhan -> R.drawable.ic_mosque
+            locSource == QiblaStore.SOURCE_MANUAL -> R.drawable.ic_edit
+            else -> R.drawable.ic_location
         }
         val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN() && !isUpdatingGps
         val warnNear = nearKaaba && (!isLive || bearingErr >= 5.0)
         val badgeColor = when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD }
         locBadge.text = text
         locBadge.setTextColor(badgeColor)
-        setTextIcon(locBadge, startRes = if (isSahlAdhan) R.drawable.ic_mosque else null, tint = badgeColor, sizeDp = 18)
+        setTextIcon(locBadge, startRes = badgeIcon, tint = badgeColor, sizeDp = 18)
         locBadge.background = GradientDrawable().apply {
             setColor(when { warnNear -> ORANGE_SOFT; isLive -> GREEN_SOFT; else -> GOLD_SOFT })
             setStroke(dp(1), badgeColor)
@@ -846,23 +890,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
               "أشارت بوصلتك ${f1(abs(rawDelta))}° $dirWord عن $bodyName (التصحيح: $signTxt).\n\nالمجال: $fieldDesc")
         }
 
-        val dlg = ArabicDialogBuilder(this)
-            .setTitle(t("Sky Calibration ($bodyName)", "المعايرة من $bodyName"))
-            .setMessage(msg)
-            .setPositiveButton(t("Lock 2 min (this session)", "تثبيت دقيقتين (هذه الجلسة)")) { _, _ ->
-                applySessionLock()
-                Toast.makeText(
-                    this,
-                    t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null)
-
+        val lockAction = SahlUi.Action(t("Lock 2 min (this session)", "تثبيت دقيقتين (هذه الجلسة)"), primary = true) {
+            applySessionLock()
+            Toast.makeText(
+                this,
+                t("Compass fine-tuned from $bodyName (gyro locked for 2 min)", "تمت معايرة البوصلة من $bodyName (تثبيت الجيروسكوب لدقيقتين)"),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        val cancelAction = SahlUi.Action(t("Cancel", "إلغاء"))
         val trimVal = measuredTrim
-        if (canSaveTrim && trimVal != null) {
+        val actions = if (canSaveTrim && trimVal != null) {
             val trimSign = (if (trimVal >= 0) "+" else "") + f1(trimVal) + "°"
-            dlg.setNeutralButton(t("Save Device Trim ($trimSign)", "حفظ تصحيح الجهاز ($trimSign)")) { _, _ ->
+            listOf(lockAction, SahlUi.Action(t("Save Device Trim ($trimSign)", "حفظ تصحيح الجهاز ($trimSign)")) {
                 saveDeviceTrim(trimVal, if (shadowUseMoon) "Moon" else "Sun")
                 applySessionLock()
                 Toast.makeText(
@@ -870,41 +910,50 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     t("Saved Device Trim $trimSign for all locations", "تم حفظ تصحيح الجهاز $trimSign لجميع المواقع"),
                     Toast.LENGTH_SHORT
                 ).show()
-            }
-        }
-        dlg.show()
+            }, cancelAction)
+        } else listOf(cancelAction, lockAction)
+        SahlUi.sahlDialog(this, t("Sky Calibration ($bodyName)", "المعايرة من $bodyName"), msg, actions = actions)
     }
 
     // ---------------------------------------------------------------- Offline City Picker & Saved Places
 
-    private fun openLocationPicker() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
-            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+    private fun pickerRow(text: String, iconRes: Int?, fg: Int, fill: Int, stroke: Int, bold: Boolean, onClick: () -> Unit) =
+        TextView(this).apply {
+            this.text = text
+            textSize = 14.5f; setTextColor(fg)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            minHeight = dp(44)
+            gravity = Gravity.CENTER_VERTICAL
+            if (iconRes != null) setTextIcon(this, startRes = iconRes, tint = fg, sizeDp = 18)
+            background = SahlUi.ripple(SahlUi.shape(fill, dp(12), dp(1), stroke), fg, dp(12))
+            isClickable = true; isFocusable = true
+            setOnClickListener { onClick() }
         }
 
-        lateinit var dialog: android.app.AlertDialog
+    private fun styledField(hint: String) = EditText(this).apply {
+        this.hint = hint
+        textSize = 14.5f
+        setTextColor(INK); setHintTextColor(MUTED)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        background = SahlUi.shape(BG, dp(12), dp(1), RING)
+    }
+
+    private fun openLocationPicker() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        lateinit var dialog: android.app.Dialog
+        val rowLp = { LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) } }
 
         // Live GPS option
-        box.addView(TextView(this).apply {
-            text = t("📍 Use Live GPS", "📍 استخدام GPS المباشر")
-            textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(GREEN_SOFT); setStroke(dp(1), GREEN); cornerRadius = dp(10).toFloat()
-            }
-            isClickable = true
-            setOnClickListener {
-                restoredGpsSnapshot = false
-                locSource = QiblaStore.SOURCE_GPS
-                locAt = 0L
-                permissionAsked = false
-                startLocation()
-                updateLocationBadge()
-                dialog.dismiss()
-            }
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        box.addView(pickerRow(t("Use Live GPS", "استخدام GPS المباشر"), R.drawable.ic_location, GREEN, GREEN_SOFT, GREEN, true) {
+            restoredGpsSnapshot = false
+            locSource = QiblaStore.SOURCE_GPS
+            locAt = 0L
+            permissionAsked = false
+            startLocation()
+            updateLocationBadge()
+            dialog.dismiss()
+        }, rowLp())
 
         // Optional SahlAdhan Union location (queried off the UI thread)
         val adhanSlot = LinearLayout(this).apply {
@@ -914,19 +963,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         box.addView(adhanSlot, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         // Manual coordinates button
-        box.addView(TextView(this).apply {
-            text = t("✎ Enter Lat / Lon Manually", "✎ إدخال خط العرض والطول يدويًا")
-            textSize = 14f; setTextColor(INK)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT); setStroke(dp(1), RING); cornerRadius = dp(10).toFloat()
-            }
-            isClickable = true
-            setOnClickListener {
-                dialog.dismiss()
-                openManualCoordsDialog()
-            }
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        box.addView(pickerRow(t("Enter Lat / Lon Manually", "إدخال خط العرض والطول يدويًا"), R.drawable.ic_edit, INK, Color.TRANSPARENT, RING, false) {
+            dialog.dismiss()
+            openManualCoordsDialog()
+        }, rowLp())
 
         // Saved places section
         val savedContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -934,17 +974,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             savedContainer.removeAllViews()
             val saved = Cities.loadSaved(this)
             if (lat.isFinite() && lon.isFinite()) {
-                savedContainer.addView(TextView(this).apply {
-                    text = t("★ Save current location", "★ حفظ الموقع الحالي")
-                    textSize = 13.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN)
-                    setPadding(dp(4), dp(4), dp(4), dp(6))
-                    isClickable = true
-                    setOnClickListener {
-                        val name = locLabel.ifBlank { "${f5(lat)}, ${f5(lon)}" }
-                        Cities.addSaved(this@MainActivity, SavedPlace(name, lat, lon))
-                        refreshSaved()
-                    }
-                })
+                savedContainer.addView(pickerRow(t("Save current location", "حفظ الموقع الحالي"), R.drawable.ic_star, GREEN, Color.TRANSPARENT, RING, true) {
+                    val name = locLabel.ifBlank { "${f5(lat)}, ${f5(lon)}" }
+                    Cities.addSaved(this@MainActivity, SavedPlace(name, lat, lon))
+                    refreshSaved()
+                }, rowLp())
             }
             if (saved.isNotEmpty()) {
                 savedContainer.addView(TextView(this).apply {
@@ -955,14 +989,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 saved.forEachIndexed { idx, p ->
                     val row = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = GradientDrawable().apply {
-                            setColor(Color.TRANSPARENT); setStroke(dp(1), RING); cornerRadius = dp(8).toFloat()
-                        }
+                        setPadding(dp(10), dp(4), dp(4), dp(4))
+                        background = SahlUi.shape(Color.TRANSPARENT, dp(12), dp(1), RING)
                     }
                     row.addView(TextView(this).apply {
                         text = "${p.name} (${f1(p.lat)}, ${f1(p.lon)})"
-                        textSize = 13.5f; setTextColor(INK)
+                        textSize = 14f; setTextColor(INK)
+                        setPadding(0, dp(8), 0, dp(8))
                         isClickable = true
                         setOnClickListener {
                             restoredGpsSnapshot = false
@@ -971,17 +1004,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                             dialog.dismiss()
                         }
                     }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                    row.addView(TextView(this).apply {
-                        text = "✕"
-                        textSize = 14f; setTextColor(RED)
-                        setPadding(dp(10), dp(2), dp(4), dp(2))
+                    row.addView(ImageView(this).apply {
+                        setImageResource(R.drawable.ic_close)
+                        setColorFilter(RED)
+                        contentDescription = t("Remove", "إزالة")
+                        setPadding(dp(10), dp(10), dp(10), dp(10))
+                        background = SahlUi.ripple(null, RED, dp(20))
                         isClickable = true
                         setOnClickListener {
                             Cities.removeSaved(this@MainActivity, idx)
                             refreshSaved()
                         }
-                    })
-                    savedContainer.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(4) })
+                    }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                    savedContainer.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
                 }
             }
         }
@@ -989,17 +1024,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         box.addView(savedContainer)
 
         // Offline city search
-        val searchInput = EditText(this).apply {
-            hint = t("Search 500+ cities (English / العربية)…", "ابحث في أكثر من 500 مدينة…")
-            textSize = 14.5f
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            setSingleLine(true)
-        }
+        val searchInput = styledField(t("Search 500+ cities (English / العربية)…", "ابحث في أكثر من 500 مدينة…")).apply { setSingleLine(true) }
         box.addView(searchInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8); bottomMargin = dp(6) })
 
         val resultsCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val resultsScroll = ScrollView(this).apply { addView(resultsCol) }
-        box.addView(resultsScroll, LinearLayout.LayoutParams(MATCH_PARENT, dp(220)))
+        box.addView(resultsCol, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         var searchGen = 0
         fun populateCities(q: String) {
@@ -1016,7 +1045,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         resultsCol.addView(TextView(this@MainActivity).apply {
                             text = label
                             textSize = 14f; setTextColor(INK)
-                            setPadding(dp(10), dp(9), dp(10), dp(9))
+                            setPadding(dp(10), dp(11), dp(10), dp(11))
+                            minHeight = dp(44)
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = SahlUi.ripple(null, GREEN, dp(10))
                             isClickable = true
                             setOnClickListener {
                                 restoredGpsSnapshot = false
@@ -1026,6 +1058,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                             }
                         })
                     }
+                    SahlUi.watch(resultsCol)
                 }
             }
         }
@@ -1038,12 +1071,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        dialog = ArabicDialogBuilder(this)
-            .setTitle(t("Location & Cities", "الموقع والمدن"))
-            .setView(box)
-            .setNegativeButton(t("Close", "إغلاق"), null)
-            .create()
-        dialog.show()
+        dialog = SahlUi.sahlBottomSheet(
+            this, t("Location & Cities", "الموقع والمدن"), box,
+            actions = listOf(SahlUi.Action(t("Close", "إغلاق")))
+        )
 
         val appCtx = applicationContext
         runIo {
@@ -1052,68 +1083,51 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 if (isFinishing || isDestroyed || !dialog.isShowing) return@post
                 val adhanName = adhanLoc.third.ifBlank { "${f5(adhanLoc.first)}, ${f5(adhanLoc.second)}" }
                 adhanSlot.removeAllViews()
-                adhanSlot.addView(TextView(this@MainActivity).apply {
-                    text = t("Use Sahl Adhan ($adhanName)", "استخدام موقع سهل للأذان ($adhanName)")
-                    textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD)
-                    setPadding(dp(12), dp(9), dp(12), dp(9))
-                    setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GOLD, sizeDp = 18)
-                    background = GradientDrawable().apply {
-                        setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(10).toFloat()
-                    }
-                    isClickable = true
-                    setOnClickListener {
-                        restoredGpsSnapshot = false
-                        resetFix()
-                        setLocation(adhanLoc.first, adhanLoc.second, 0.0, -1f, adhanName, QiblaStore.SOURCE_SAHL_ADHAN)
-                        dialog.dismiss()
-                    }
-                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+                adhanSlot.addView(pickerRow(t("Use Sahl Adhan ($adhanName)", "استخدام موقع سهل للأذان ($adhanName)"),
+                    R.drawable.ic_mosque, GOLD, GOLD_SOFT, GOLD, true) {
+                    restoredGpsSnapshot = false
+                    resetFix()
+                    setLocation(adhanLoc.first, adhanLoc.second, 0.0, -1f, adhanName, QiblaStore.SOURCE_SAHL_ADHAN)
+                    dialog.dismiss()
+                }, rowLp())
                 adhanSlot.visibility = View.VISIBLE
+                SahlUi.watch(adhanSlot)
             }
         }
     }
 
     private fun openManualCoordsDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(8))
-            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-        }
-        val nameEt = EditText(this).apply {
-            hint = t("Place name (optional)", "اسم المكان (اختياري)")
-            setSingleLine(true)
-        }
-        val latEt = EditText(this).apply {
-            hint = t("Latitude (-90 to 90)", "خط العرض (-90 إلى 90)")
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val nameEt = styledField(t("Place name (optional)", "اسم المكان (اختياري)")).apply { setSingleLine(true) }
+        val latEt = styledField(t("Latitude (-90 to 90)", "خط العرض (-90 إلى 90)")).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
             if (lat.isFinite()) setText(f5(lat))
         }
-        val lonEt = EditText(this).apply {
-            hint = t("Longitude (-180 to 180)", "خط الطول (-180 إلى 180)")
+        val lonEt = styledField(t("Longitude (-180 to 180)", "خط الطول (-180 إلى 180)")).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
             if (lon.isFinite()) setText(f5(lon))
         }
-        box.addView(nameEt)
-        box.addView(latEt)
-        box.addView(lonEt)
+        val lp = { LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) } }
+        box.addView(nameEt, lp()); box.addView(latEt, lp()); box.addView(lonEt, lp())
 
-        ArabicDialogBuilder(this)
-            .setTitle(t("Manual Coordinates", "إحداثيات يدوية"))
-            .setView(box)
-            .setPositiveButton(t("Set", "تعيين")) { _, _ ->
-                val la = latEt.text.toString().trim().toDoubleOrNull()
-                val lo = lonEt.text.toString().trim().toDoubleOrNull()
-                if (la != null && lo != null && Reliability.coordinates(la, lo)) {
-                    val nm = nameEt.text.toString().trim().ifBlank { "${f5(la)}, ${f5(lo)}" }
-                    restoredGpsSnapshot = false
-                    resetFix()
-                    setLocation(la, lo, 0.0, -1f, nm, QiblaStore.SOURCE_MANUAL)
-                } else {
-                    Toast.makeText(this, t("Invalid coordinates", "إحداثيات غير صالحة"), Toast.LENGTH_SHORT).show()
+        SahlUi.sahlDialog(
+            this, t("Manual Coordinates", "إحداثيات يدوية"), content = box,
+            actions = listOf(
+                SahlUi.Action(t("Cancel", "إلغاء")),
+                SahlUi.Action(t("Set", "تعيين"), primary = true) {
+                    val la = latEt.text.toString().trim().toDoubleOrNull()
+                    val lo = lonEt.text.toString().trim().toDoubleOrNull()
+                    if (la != null && lo != null && Reliability.coordinates(la, lo)) {
+                        val nm = nameEt.text.toString().trim().ifBlank { "${f5(la)}, ${f5(lo)}" }
+                        restoredGpsSnapshot = false
+                        resetFix()
+                        setLocation(la, lo, 0.0, -1f, nm, QiblaStore.SOURCE_MANUAL)
+                    } else {
+                        Toast.makeText(this, t("Invalid coordinates", "إحداثيات غير صالحة"), Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null)
-            .show()
+            )
+        )
     }
 
     // ---------------------------------------------------------------- settings screen
@@ -1121,21 +1135,47 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("settingsOpen", settingsView.visibility == View.VISIBLE)
+        outState.putBoolean("shadowMode", shadowMode)
+        outState.putBoolean("shadowUseMoon", shadowUseMoon)
+        outState.putBoolean("matMode", matMode)
+        outState.putBoolean("calibExpanded", calibExpanded)
+        outState.putBoolean("kaabaTestMode", kaabaTestMode || kaabaTestPending)
+    }
+
+    /** Dismisses the mat overlay or Settings; returns false when there was nothing to dismiss. */
+    private fun dismissOverlays(): Boolean = when {
+        matMode -> { setMatMode(false); true }
+        settingsView.visibility == View.VISIBLE -> { showSettings(false); true }
+        else -> false
+    }
+
+    /**
+     * Android 13+ predictive back: the callback is registered only while there is something to dismiss, so the
+     * system back-to-home animation still plays on the live compass screen.
+     */
+    private fun updateBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return
+        val need = matMode || (::settingsView.isInitialized && settingsView.visibility == View.VISIBLE)
+        val cb = backCallback ?: OnBackInvokedCallback { dismissOverlays() }.also { backCallback = it }
+        if (need && !backRegistered) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb)
+            backRegistered = true
+        } else if (!need && backRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb)
+            backRegistered = false
+        }
     }
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        when {
-            matMode -> setMatMode(false)
-            settingsView.visibility == View.VISIBLE -> showSettings(false)
-            else -> super.onBackPressed()
-        }
+        if (!dismissOverlays()) super.onBackPressed()
     }
 
     private fun setMatMode(on: Boolean) {
         matMode = on
         matOverlay.visibility = if (on) View.VISIBLE else View.GONE
+        updateBackCallback()
         val lp = window.attributes
         lp.screenBrightness = if (on) 0.03f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp
@@ -1150,6 +1190,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         settingsView.visibility = if (show) View.VISIBLE else View.GONE
         mainView.visibility = if (show) View.GONE else View.VISIBLE
         scroll.scrollTo(0, 0)
+        // Let the screen sleep while reading Settings; keep it on for the live compass.
+        if (show) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateBackCallback()
         if (show) {
             handler.removeCallbacks(ticker)
         } else if (resumed) {
@@ -1168,8 +1212,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         for ((key, label, desc) in options) {
             val selected = key == current
             val row = TextView(this).apply {
-                text = (if (selected) "●  " else "○  ") + label + (if (desc != null) "\n" + desc else "")
+                text = label + (if (desc != null) "\n" + desc else "")
                 textSize = 15f
+                setTextIcon(this, startRes = if (selected) R.drawable.ic_radio_on else R.drawable.ic_radio_off,
+                    tint = if (selected) GREEN else MUTED, sizeDp = 20)
                 setTextColor(if (selected) GREEN else INK)
                 if (selected) setTypeface(typeface, Typeface.BOLD)
                 setLineSpacing(0f, 1.1f)
@@ -1183,6 +1229,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
             settingsView.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
         }
+    }
+
+    private fun addToggle(title: String, desc: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
+        settingsView.addView(SahlUi.toggleRow(this, SahlUi.Palette(dark), title, desc, checked, onChange),
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
     }
 
     private fun buildSettings() {
@@ -1210,6 +1261,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         settingsView.addView(updateButton)
 
+        settingsView.addView(sectionTitle(t("TOOLS & BACKUP", "الأدوات والنسخ الاحتياطي")))
+        for (row in tools.settingsRows()) {
+            settingsView.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        }
+
         choiceGroup(t("METHOD", "طريقة التحديد"), listOf(
             Triple("direct", t("Direct clean-field lock (recommended)", "قفل مباشر للمجال النظيف (موصى به)"),
                 t("Locks directly to clean Earth-field readings. Shows a quick approximate arrow in fair fields while finding a clean spot.",
@@ -1221,15 +1277,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             method = k; prefs.edit().putString("method", k).apply(); resetFix(); buildSettings()
         }
 
-        choiceGroup(t("ROOM AVERAGING (EXPERIMENTAL)", "متوسط الغرفة (تجريبي)"), listOf(
-            Triple("off", t("Off (recommended)", "متوقف (موصى به)"),
-                t("Direct clean-field lock or Sun/Moon calibration is more accurate. Saves battery by keeping step sensors off.",
-                  "القفل المباشر في مجال نظيف أو المعايرة بالشمس والقمر أدق. يوفر البطارية بإبقاء حسّاسات الخطوات متوقفة.")),
-            Triple("on", t("On (opt-in indoor average)", "مُفعّل (متوسط داخلي اختياري)"),
-                t("Walk across 3+ spots indoors to average readings. Automatically bypassed whenever the magnetic field is clean (≥75% match).",
-                  "امشِ عبر 3 أماكن أو أكثر في الداخل لحساب المتوسط. يُتجاوز تلقائيًا عندما يكون المجال المغناطيسي نظيفًا (تطابق ≥75%)."))
-        ), if (roomAverageEnabled) "on" else "off") { k ->
-            val enable = k == "on"
+        settingsView.addView(sectionTitle(t("ROOM AVERAGING (EXPERIMENTAL)", "متوسط الغرفة (تجريبي)")))
+        addToggle(
+            t("Room averaging", "متوسط الغرفة"),
+            t("Walk across 3+ spots indoors to average readings. Off is recommended: a direct clean-field lock or Sun/Moon calibration is more accurate and saves battery. Automatically bypassed whenever the magnetic field is clean (75%+ match).",
+              "امشِ عبر 3 أماكن أو أكثر في الداخل لحساب المتوسط. الإيقاف موصى به: القفل المباشر في مجال نظيف أو المعايرة بالشمس والقمر أدق ويوفر البطارية. يُتجاوز تلقائيًا عندما يكون المجال المغناطيسي نظيفًا (تطابق 75% أو أكثر).")
+        , roomAverageEnabled) { enable ->
             roomAverageEnabled = enable
             QiblaStore.setRoomAverageEnabled(this, enable)
             if (!enable) {
@@ -1343,20 +1396,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             detailed = k == "detailed"; prefs.edit().putString("view", k).apply(); buildSettings()
         }
 
-        choiceGroup(t("VIBRATION GUIDANCE", "التوجيه بالاهتزاز"), listOf(
-            Triple("on", t("On", "مُفعّل"), t("Ticks get faster as you turn toward the Qibla, then a double buzz at ±3°.",
-                                              "نبضات تتسارع كلما اقتربت من القبلة، ثم اهتزازة مزدوجة عند ±3°.")),
-            Triple("off", t("Off", "متوقف"), null)
-        ), if (vibOn) "on" else "off") { k ->
-            vibOn = k == "on"; prefs.edit().putBoolean("vib", vibOn).apply(); if (vibOn) pulse(40); buildSettings()
+        settingsView.addView(sectionTitle(t("VIBRATION GUIDANCE", "التوجيه بالاهتزاز")))
+        addToggle(t("Vibration", "الاهتزاز"),
+            t("Ticks get faster as you turn toward the Qibla, then a double buzz at ±3°.",
+              "نبضات تتسارع كلما اقتربت من القبلة، ثم اهتزازة مزدوجة عند ±3°."), vibOn) { on ->
+            vibOn = on; prefs.edit().putBoolean("vib", vibOn).apply(); if (vibOn) pulse(40); buildSettings()
         }
 
-        choiceGroup(t("VOICE GUIDANCE", "التوجيه الصوتي"), listOf(
-            Triple("on", t("On", "مُفعّل"), t("Speaks turning cues and announces when aligned with the Qibla.",
-                                              "ينطق اتجاه الاستدارة ويعلن عند محاذاة القبلة.")),
-            Triple("off", t("Off", "متوقف"), null)
-        ), if (ttsOn) "on" else "off") { k ->
-            ttsOn = k == "on"; prefs.edit().putBoolean("tts", ttsOn).apply()
+        settingsView.addView(sectionTitle(t("VOICE GUIDANCE", "التوجيه الصوتي")))
+        addToggle(t("Voice", "الصوت"),
+            t("Speaks turning cues and announces when aligned with the Qibla.",
+              "ينطق اتجاه الاستدارة ويعلن عند محاذاة القبلة."), ttsOn) { on ->
+            ttsOn = on; prefs.edit().putBoolean("tts", ttsOn).apply()
             if (ttsOn) initTts() else tts?.stop()
             updateVoiceButton(); buildSettings()
         }
@@ -1370,12 +1421,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 events.joinToString("\n") { "• " + fmtEvent(it) }
             textSize = 14f; setTextColor(INK); setLineSpacing(0f, 1.15f); setPadding(dp(4), 0, dp(4), dp(8))
         })
-        choiceGroup(t("Reminder", "التذكير"), listOf(
-            Triple("on", t("Remind me", "ذكّرني"), t("The evening before, and 15 minutes before.", "في المساء السابق، وقبل الموعد بـ 15 دقيقة.")),
-            Triple("off", t("No reminder", "بدون تذكير"), null)
-        ), if (Reminders.enabled(this)) "on" else "off") { k ->
-            prefs.edit().putBoolean("remind", k == "on").apply()
-            if (k == "on" && Build.VERSION.SDK_INT >= 33 &&
+        settingsView.addView(sectionTitle(t("REMINDER", "التذكير")))
+        addToggle(t("Remind me", "ذكّرني"), t("The evening before, and 15 minutes before.", "في المساء السابق، وقبل الموعد بـ 15 دقيقة."),
+            Reminders.enabled(this)) { on ->
+            prefs.edit().putBoolean("remind", on).apply()
+            if (on && Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)
             }
@@ -1400,8 +1450,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             textSize = 14f; setTextColor(INK); setLineSpacing(0f, 1.15f); setPadding(dp(4), 0, dp(4), 0)
         })
         settingsView.addView(TextView(this).apply {
-            text = t("✉ Contact: alysherif1309@gmail.com", "✉ للتواصل: alysherif1309@gmail.com")
+            text = t("Contact: alysherif1309@gmail.com", "للتواصل: alysherif1309@gmail.com")
             textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); setPadding(dp(4), dp(14), dp(4), dp(4))
+            setTextIcon(this, startRes = R.drawable.ic_mail, tint = GREEN, sizeDp = 20)
             isClickable = true
             setOnClickListener {
                 try {
@@ -1410,8 +1461,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
         })
         settingsView.addView(TextView(this).apply {
-            text = t("Source code on GitHub ↗", "الشيفرة المصدرية على GitHub ↗")
+            text = t("Source code on GitHub", "الشيفرة المصدرية على GitHub")
             textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); setPadding(dp(4), dp(14), dp(4), dp(8))
+            setTextIcon(this, endRes = R.drawable.ic_open_in_new, tint = GREEN, sizeDp = 18)
             isClickable = true
             setOnClickListener {
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/AliSherif1309/SahlQibla"))) } catch (_: Exception) {}
@@ -1534,11 +1586,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             handler.post(ticker)
         }
         updates.onResume()
+        if (kaabaTestRestore) { kaabaTestMode = true; kaabaTestRestore = false }
+        tools.onResume()
     }
 
     override fun onPause() {
         super.onPause()
         resumed = false
+        kaabaTestPending = kaabaTestMode && isChangingConfigurations
         kaabaTestMode = false
         updates.onPause()
         sm.unregisterListener(this)
@@ -1555,6 +1610,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         tts?.shutdown()
         tts = null
         updates.close()
+        tools.close()
+        if (Build.VERSION.SDK_INT >= 33 && backRegistered) {
+            backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backRegistered = false
+        }
         super.onDestroy()
     }
 
@@ -1627,6 +1687,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode in QiblaToolsHub.REQ_SETUP_LOCATION..QiblaToolsHub.REQ_SETUP_NOTIFICATIONS) {
+            if (requestCode == QiblaToolsHub.REQ_SETUP_LOCATION && grantResults.any { it == PackageManager.PERMISSION_GRANTED }) startLocation()
+            tools.onPermissionResult(requestCode)
+            return
+        }
         if (requestCode == 2) {
             if (grantResults.isEmpty() || grantResults[0] != PackageManager.PERMISSION_GRANTED) {
                 prefs.edit().putBoolean("remind", false).apply()
@@ -1636,6 +1701,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return
         }
         if (requestCode == 1 && grantResults.any { it == PackageManager.PERMISSION_GRANTED }) startLocation()
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        tools.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onLocationChanged(l: Location) {
@@ -1698,12 +1770,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     @Suppress("DEPRECATION")
+    private fun displayRotation(): Int =
+        if (Build.VERSION.SDK_INT >= 30) (display?.rotation ?: Surface.ROTATION_0)
+        else @Suppress("DEPRECATION") windowManager.defaultDisplay.rotation
+
     private fun headingOf(r: FloatArray): Double? =
-        Reliability.heading(r, windowManager.defaultDisplay.rotation)
+        Reliability.heading(r, displayRotation())
 
     @Suppress("DEPRECATION")
     private fun tiltedHeadingOf(r: FloatArray): Double? =
-        Reliability.tiltedHeading(r, windowManager.defaultDisplay.rotation)
+        Reliability.tiltedHeading(r, displayRotation())
 
     private fun fallbackHeading(now: Long, magnetic: FloatArray) {
         if (!Reliability.fresh(now, accelAt, 500L)) { magHeading = null; skyMagHeading = null; return }
@@ -1727,7 +1803,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         if (!isStepEvent && !Reliability.fresh(now, ev.timestamp / 1_000_000L, 500L)) return
         if (ev.values.any { !it.isFinite() }) return
         @Suppress("DEPRECATION")
-        val rotation = windowManager.defaultDisplay.rotation
+        val rotation = displayRotation()
         if (lastDisplayRotation != rotation) { resetFix(); lastDisplayRotation = rotation }
         when (ev.sensor.type) {
             Sensor.TYPE_GAME_ROTATION_VECTOR -> {
@@ -1973,9 +2049,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // ---------------------------------------------------------------- render
 
-    private fun setStatus(text: String, fg: Int, bg: Int) {
+    private fun setStatus(text: String, fg: Int, bg: Int, icon: Int = 0) {
         statusTv.text = text
         statusTv.setTextColor(fg)
+        val res = if (icon != 0) icon else when (fg) {
+            RED, ORANGE -> R.drawable.ic_warning
+            GREEN -> R.drawable.ic_check
+            else -> 0
+        }
+        setTextIcon(statusTv, startRes = if (res != 0) res else null, tint = fg, sizeDp = 18)
         statusTv.background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(12).toFloat() }
     }
 
@@ -2059,14 +2141,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val mins = (ev - now) / 60_000L
         val today = Instant.ofEpochMilli(ev).atZone(ZoneId.systemDefault()).toLocalDate() == Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()).toLocalDate()
         sunCard.text = when {
-            abs(ev - now) <= 10 * 60_000L -> t("☀️ NOW: the sun is over the Kaaba. Every vertical shadow points approximately AWAY from the Qibla — compare it with the arrow!",
-                                               "☀️ الآن: الشمس فوق الكعبة. ظل أي شيء عمودي يشير بعكس اتجاه القبلة تقريبًا — قارنه بالسهم!")
-            mins in 1..90 -> t("☀️ In $mins min ($time) the sun will be over the Kaaba: shadows will point approximately away from the Qibla.",
-                               "☀️ بعد $mins دقيقة ($time) تكون الشمس فوق الكعبة: ستشير الظلال بعكس اتجاه القبلة تقريبًا.")
-            today -> t("☀️ Today at $time the sun is over the Kaaba. At that minute every shadow points approximately away from the Qibla — a natural check.",
-                       "☀️ اليوم الساعة $time تكون الشمس فوق الكعبة. في تلك الدقيقة يشير كل ظل بعكس اتجاه القبلة تقريبًا — للتحقق الطبيعي.")
-            else -> t("☀️ Tomorrow at $time the sun is over the Kaaba — every shadow will point approximately away from the Qibla.",
-                      "☀️ غدًا الساعة $time تكون الشمس فوق الكعبة — سيشير كل ظل بعكس اتجاه القبلة تقريبًا.")
+            abs(ev - now) <= 10 * 60_000L -> t("NOW: the sun is over the Kaaba. Every vertical shadow points approximately AWAY from the Qibla — compare it with the arrow!",
+                                               "الآن: الشمس فوق الكعبة. ظل أي شيء عمودي يشير بعكس اتجاه القبلة تقريبًا — قارنه بالسهم!")
+            mins in 1..90 -> t("In $mins min ($time) the sun will be over the Kaaba: shadows will point approximately away from the Qibla.",
+                               "بعد $mins دقيقة ($time) تكون الشمس فوق الكعبة: ستشير الظلال بعكس اتجاه القبلة تقريبًا.")
+            today -> t("Today at $time the sun is over the Kaaba. At that minute every shadow points approximately away from the Qibla — a natural check.",
+                       "اليوم الساعة $time تكون الشمس فوق الكعبة. في تلك الدقيقة يشير كل ظل بعكس اتجاه القبلة تقريبًا — للتحقق الطبيعي.")
+            else -> t("Tomorrow at $time the sun is over the Kaaba — every shadow will point approximately away from the Qibla.",
+                      "غدًا الساعة $time تكون الشمس فوق الكعبة — سيشير كل ظل بعكس اتجاه القبلة تقريبًا.")
         }
     }
 
@@ -2096,22 +2178,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val shadowAz = Astro.shadowAzimuth(bodyAz)
             setStatus(
                 if (shadowUseMoon) {
-                    t("🌙 Magnet-free Moon Mode: point the top of your phone toward the Moon (alt ${f1(bodyAlt)}°). The green arrow points to the Qibla.",
-                      "🌙 وضع القمر بدون مغناطيس: وجّه أعلى الهاتف نحو القمر (الارتفاع ${f1(bodyAlt)}°). السهم الأخضر يشير إلى القبلة.")
+                    t("Magnet-free Moon Mode: point the top of your phone toward the Moon (alt ${f1(bodyAlt)}°). The green arrow points to the Qibla.",
+                      "وضع القمر بدون مغناطيس: وجّه أعلى الهاتف نحو القمر (الارتفاع ${f1(bodyAlt)}°). السهم الأخضر يشير إلى القبلة.")
                 } else {
-                    t("☀️ Magnet-free Shadow Mode: point the top of your phone toward the Sun, OR align the dashed bottom line with a vertical object's shadow (az ${f1(shadowAz)}°).",
-                      "☀️ وضع الظل بدون مغناطيس: وجّه أعلى الهاتف نحو الشمس، أو طابِق الخط المتقطع السفلي مع ظل أي جسم عمودي (سمت ${f1(shadowAz)}°).")
+                    t("Magnet-free Shadow Mode: point the top of your phone toward the Sun, OR align the dashed bottom line with a vertical object's shadow (az ${f1(shadowAz)}°).",
+                      "وضع الظل بدون مغناطيس: وجّه أعلى الهاتف نحو الشمس، أو طابِق الخط المتقطع السفلي مع ظل أي جسم عمودي (سمت ${f1(shadowAz)}°).")
                 },
-                GOLD, GOLD_SOFT
+                GOLD, GOLD_SOFT, if (shadowUseMoon) R.drawable.ic_moon else R.drawable.ic_sun
             )
             val canLock = gameSensor != null && (skyGameHeading ?: gameHeading) != null &&
                 Reliability.fresh(SystemClock.elapsedRealtime(), gameAt, Reliability.SENSOR_MAX_AGE_MS)
             skyTuneBtn.visibility = if (canLock) View.VISIBLE else View.GONE
             if (canLock) {
                 skyTuneBtn.text = if (shadowUseMoon) {
-                    t("🎯 Lock & fine-tune compass from Moon", "🎯 معايرة البوصلة من القمر")
+                    t("Lock & fine-tune compass from Moon", "معايرة البوصلة من القمر")
                 } else {
-                    t("🎯 Lock & fine-tune compass from Sun", "🎯 معايرة البوصلة من الشمس")
+                    t("Lock & fine-tune compass from Sun", "معايرة البوصلة من الشمس")
                 }
             }
         } else {
@@ -2202,10 +2284,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         kaabaTestBtn.visibility = if (showKaabaTest) View.VISIBLE else View.GONE
         if (showKaabaTest) {
             kaabaTestBtn.text = if (kaabaTestMode) {
-                t("✕ Exit Kaaba test mode", "✕ إيقاف وضع اختبار الكعبة")
+                t("Exit Kaaba test mode", "إيقاف وضع اختبار الكعبة")
             } else {
-                t("🧪 Test arrow here (at Kaaba)", "🧪 اختبار السهم هنا (عند الكعبة)")
+                t("Test arrow here (at Kaaba)", "اختبار السهم هنا (عند الكعبة)")
             }
+            setTextIcon(kaabaTestBtn, startRes = if (kaabaTestMode) R.drawable.ic_close else R.drawable.ic_flask, tint = GOLD, sizeDp = 18)
         }
 
         // Magnetic-field quality meter: strictly reflects 0–100% Earth-field match (green/amber/red)
@@ -2272,7 +2355,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 magSensor == null || rotSensor == null && accelSensor == null -> {
                     turnTv.text = t("No compass in this phone", "لا توجد بوصلة في هذا الهاتف")
-                    setStatus(t("Switch to ☀️ Sun & Moon mode above for magnet-free Qibla guidance.", "بدّل إلى وضع ☀️ الشمس والقمر أعلاه لتحديد القبلة بدون بوصلة."), RED, RED_SOFT)
+                    setStatus(t("Switch to Sun & Moon mode above for magnet-free Qibla guidance.", "بدّل إلى وضع الشمس والقمر أعلاه لتحديد القبلة بدون بوصلة."), RED, RED_SOFT)
                 }
                 magHeading == null -> {
                     turnTv.text = t("Hold the phone flat", "أمسك الهاتف بشكل مستوٍ")
@@ -2284,13 +2367,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 quality == Q.BAD && now - noFixSince > 8000 -> {
                     turnTv.text = t("Interference here", "يوجد تشويش هنا")
-                    setStatus(t("⚠ Strong interference in this area. Try the middle of the room, near a window, or switch to ☀️ Sun & Moon mode above.",
-                                "⚠ تشويش قوي في هذا المكان. جرّب وسط الغرفة، أو قرب نافذة، أو بدّل إلى وضع ☀️ الشمس والقمر أعلاه."), RED, RED_SOFT)
+                    setStatus(t("Strong interference in this area. Try the middle of the room, near a window, or switch to Sun & Moon mode above.",
+                                "تشويش قوي في هذا المكان. جرّب وسط الغرفة، أو قرب نافذة، أو بدّل إلى وضع الشمس والقمر أعلاه."), RED, RED_SOFT)
                 }
                 quality == Q.BAD -> {
                     turnTv.text = t("Interference here", "يوجد تشويش هنا")
-                    setStatus(t("⚠ Something nearby is bending the magnetic field. Walk 1–2 m away from metal (cars, desks, steel doors, laptops).",
-                                "⚠ شيء قريب يُشوّه المجال المغناطيسي. ابتعد مترًا أو مترين عن المعادن (السيارات، المكاتب، الأبواب الحديدية، الحواسيب)."), RED, RED_SOFT)
+                    setStatus(t("Something nearby is bending the magnetic field. Walk 1–2 m away from metal (cars, desks, steel doors, laptops).",
+                                "شيء قريب يُشوّه المجال المغناطيسي. ابتعد مترًا أو مترين عن المعادن (السيارات، المكاتب، الأبواب الحديدية، الحواسيب)."), RED, RED_SOFT)
                 }
                 gameSensor != null && offset != null && !Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS) -> {
                     turnTv.text = t("Direction reference expired", "انتهت صلاحية مرجع الاتجاه")
@@ -2379,18 +2462,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 kaabaTestMode -> {
                     val distInt = distM.roundToInt()
                     setStatus(
-                        t("🧪 Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote$updatingLocNote",
-                          "🧪 وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote$updatingLocNote"),
-                        ORANGE, ORANGE_SOFT
+                        t("Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote$updatingLocNote",
+                          "وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote$updatingLocNote"),
+                        ORANGE, ORANGE_SOFT, R.drawable.ic_flask
                     )
                 }
                 isSky -> {
                     val remSec = max(0L, (Reliability.SKY_HOLD_MAX_AGE_MS - (now - skyAnchorAt)) / 1000L)
                     val bodyName = if (skyBodyIsMoon) t("Moon", "القمر") else t("Sun", "الشمس")
                     setStatus(
-                        t("🎯 Fine-tuned from $bodyName — gyro-locked (${remSec}s left, magnet ignored)$gpsNote$updatingLocNote",
-                          "🎯 تمت المعايرة من $bodyName — مثبّت بالجيروسكوب (متبقي ${remSec} ث، تجاهل المغناطيس)$gpsNote$updatingLocNote"),
-                        GREEN, GREEN_SOFT
+                        t("Fine-tuned from $bodyName — gyro-locked (${remSec}s left, magnet ignored)$gpsNote$updatingLocNote",
+                          "تمت المعايرة من $bodyName — مثبّت بالجيروسكوب (متبقي ${remSec} ث، تجاهل المغناطيس)$gpsNote$updatingLocNote"),
+                        GREEN, GREEN_SOFT, R.drawable.ic_target
                     )
                 }
                 quality == Q.UNKNOWN -> setStatus(t("Recent reference only — field checks unavailable; direction may drift.",

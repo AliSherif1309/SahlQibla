@@ -19,16 +19,33 @@
         android:maxLines="1"
         android:ellipsize="end" />
 
-    <TextView
-        android:id="@+id/widget_bearing"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="🕋 —°"
-        android:textColor="#F5C84C"
-        android:textSize="22sp"
-        android:textStyle="bold"
-        android:maxLines="1" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <ImageView
+            android:id="@+id/widget_kaaba_icon"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_marginEnd="6dp"
+            android:src="@drawable/ic_kaaba"
+            android:tint="#F5C84C"
+            android:contentDescription="@null" />
+
+        <TextView
+            android:id="@+id/widget_bearing"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="—°"
+            android:textColor="#F5C84C"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:maxLines="1" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/widget_distance"
@@ -50,13 +67,31 @@
         android:maxLines="1"
         android:ellipsize="end" />
 
-    <TextView
-        android:id="@+id/widget_sun"
+    <LinearLayout
+        android:id="@+id/widget_sun_row"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:textColor="#D4AF37"
-        android:textSize="10sp"
-        android:maxLines="1"
-        android:ellipsize="end" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <ImageView
+            android:id="@+id/widget_sun_icon"
+            android:layout_width="12dp"
+            android:layout_height="12dp"
+            android:layout_marginEnd="4dp"
+            android:src="@drawable/ic_sun"
+            android:tint="#D4AF37"
+            android:contentDescription="@null" />
+
+        <TextView
+            android:id="@+id/widget_sun"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textColor="#D4AF37"
+            android:textSize="10sp"
+            android:maxLines="1"
+            android:ellipsize="end" />
+    </LinearLayout>
 </LinearLayout>

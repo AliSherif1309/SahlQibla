@@ -1,7 +1,7 @@
 package com.aly.trueqibla
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.widget.Toast
 import java.util.concurrent.Executors
 
@@ -12,7 +12,7 @@ class AppUpdates(private val activity: Activity, private val arabic: Boolean) {
     private var busy = false
     private var resumed = false
     @Volatile private var closed = false
-    private var dialog: AlertDialog? = null
+    private var dialog: Dialog? = null
     var onChanged: (() -> Unit)? = null
     private fun t(en: String, ar: String) = if (arabic) ar else en
     private fun toast(text: String) { Toast.makeText(activity, text, Toast.LENGTH_LONG).show() }
@@ -57,15 +57,19 @@ class AppUpdates(private val activity: Activity, private val arabic: Boolean) {
     private fun showOffer() {
         val r = offer ?: return
         dialog?.dismiss()
-        dialog = AlertDialog.Builder(activity)
-            .setTitle(t("New version available: ${r.name}", "إصدار جديد متاح: ${r.name}"))
-            .setMessage(r.notes.ifBlank { t("A new version of Sahl Qibla is ready.", "إصدار جديد من سهل للقبلة جاهز.") })
-            .setPositiveButton(t("Update now", "حدّث الآن")) { _, _ ->
-                Updater.downloadAndInstall(activity, r)
-                toast(t("Downloading in your browser — tap the download when it finishes to install",
-                    "جارٍ التنزيل في المتصفح — اضغط على الملف بعد انتهاء التنزيل لتثبيته"))
-            }
-            .setNegativeButton(t("Later", "لاحقًا"), null)
-            .show()
+        dialog = SahlUi.sahlDialog(
+            activity,
+            title = t("New version available: ${r.name}", "إصدار جديد متاح: ${r.name}"),
+            message = r.notes.ifBlank { t("A new version of Sahl Qibla is ready.", "إصدار جديد من سهل للقبلة جاهز.") },
+            actions = listOf(
+                SahlUi.Action(t("Later", "لاحقًا")),
+                SahlUi.Action(t("Update now", "حدّث الآن"), primary = true) {
+                    Updater.downloadAndInstall(activity, r)
+                    toast(t("Downloading in your browser — tap the download when it finishes to install",
+                        "جارٍ التنزيل في المتصفح — اضغط على الملف بعد انتهاء التنزيل لتثبيته"))
+                }
+            ),
+            onDismiss = { dialog = null }
+        )
     }
 }
