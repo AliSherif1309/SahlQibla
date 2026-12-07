@@ -24,7 +24,7 @@ object Updater {
     private const val REPO = "AliSherif1309/SahlQibla"
     data class Release(val code: Int, val name: String, val apkUrl: String, val notes: String)
 
-    private fun ar(c: Context) = c.resources.configuration.locales[0].language == "ar"
+    private fun ar(c: Context) = SahlUi.isArabic(c)
     fun tr(c: Context, en: String, arText: String) = if (ar(c)) arText else en
 
     private fun json(url: String): JSONObject {

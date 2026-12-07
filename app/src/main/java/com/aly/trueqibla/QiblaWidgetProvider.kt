@@ -47,7 +47,7 @@ class QiblaWidgetProvider : AppWidgetProvider() {
             if (snap != null && snap.bearing.isFinite()) {
                 views.setTextViewText(
                     R.id.widget_bearing,
-                    String.format(Locale.US, "🕋 %.1f°", snap.bearing)
+                    String.format(Locale.US, "%.1f°", snap.bearing)
                 )
                 val km = String.format(Locale.US, "%,d", snap.distanceKm.toInt())
                 views.setTextViewText(
@@ -59,7 +59,7 @@ class QiblaWidgetProvider : AppWidgetProvider() {
                 }
                 views.setTextViewText(R.id.widget_location, loc)
             } else {
-                views.setTextViewText(R.id.widget_bearing, "🕋 —°")
+                views.setTextViewText(R.id.widget_bearing, "—°")
                 views.setTextViewText(
                     R.id.widget_distance,
                     if (ar) "افتح لتحديد الموقع" else "Tap to set location"
@@ -72,11 +72,13 @@ class QiblaWidgetProvider : AppWidgetProvider() {
                 val loc = if (ar) Locale.forLanguageTag("ar") else Locale.US
                 val dateTxt = DateTimeFormatter.ofPattern("d MMM", loc)
                     .format(Instant.ofEpochMilli(nextSun).atZone(ZoneId.systemDefault()))
+                views.setViewVisibility(R.id.widget_sun_row, android.view.View.VISIBLE)
                 views.setTextViewText(
                     R.id.widget_sun,
-                    if (ar) "☀️ التعامد: $dateTxt" else "☀️ Kaaba sun: $dateTxt"
+                    if (ar) "التعامد: $dateTxt" else "Kaaba sun: $dateTxt"
                 )
             } else {
+                views.setViewVisibility(R.id.widget_sun_row, android.view.View.GONE)
                 views.setTextViewText(R.id.widget_sun, "")
             }
 
