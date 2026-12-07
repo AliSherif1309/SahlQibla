@@ -86,6 +86,7 @@ class CompassTuner {
         const val MIN_STEPS_PER_SPOT = 4
         const val MIN_SPOT_COOLDOWN_MS = 3_000L
         const val MIN_EARTH_FIELD_MATCH = 0.65
+        const val CLEAN_FIELD_BYPASS_MATCH = 0.75
         const val READY_STD_ERR_3_SPOTS = 4.5
         const val READY_STD_ERR_4_PLUS = 5.5
         const val HUBER_DELTA_DEG = 6.0
@@ -201,6 +202,17 @@ class CompassTuner {
 
     /** Active room-average bias in degrees, or null whenever Sun Calibration is active or unavailable. */
     fun effectiveRoomBiasDeg(): Double? = if (sunCalibrationActive) null else lastResult.offsetDeg
+
+    /**
+     * Active room-average bias gated by opt-in [roomAverageEnabled] and clean-field bypass:
+     * returns null when room-averaging is OFF, Sun Calibration is active, or
+     * `earthFieldMatch(se, de) >= CLEAN_FIELD_BYPASS_MATCH` (0.75).
+     */
+    fun effectiveRoomBiasDeg(se: Double, de: Double, roomAverageEnabled: Boolean = true): Double? {
+        if (!roomAverageEnabled || sunCalibrationActive) return null
+        if (earthFieldMatch(se, de) >= CLEAN_FIELD_BYPASS_MATCH) return null
+        return lastResult.offsetDeg
+    }
 
     /**
      * Records real physical steps from `TYPE_STEP_DETECTOR`, `TYPE_STEP_COUNTER`, or `StepEnergyGate`.

@@ -22,6 +22,49 @@ object QiblaStore {
     const val SOURCE_SAHL_ADHAN = "sahl_adhan"
     const val SOURCE_MANUAL = "manual"
     const val SOURCE_LAST_KNOWN = "last_known"
+    const val PREF_ROOM_AVERAGE_ENABLED = "room_average_enabled"
+    const val DEFAULT_ROOM_AVERAGE_ENABLED = false
+    const val SAVE_MIN_INTERVAL_MS = 30_000L
+
+    fun isRoomAverageEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences("qibla", Context.MODE_PRIVATE)
+            .getBoolean(PREF_ROOM_AVERAGE_ENABLED, DEFAULT_ROOM_AVERAGE_ENABLED)
+
+    fun setRoomAverageEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences("qibla", Context.MODE_PRIVATE).edit()
+            .putBoolean(PREF_ROOM_AVERAGE_ENABLED, enabled)
+            .apply()
+    }
+
+    /**
+     * Returns true when a location update warrants persisting to SharedPreferences:
+     * - first save or moved > 0.002° (~220 m),
+     * - location source changed,
+     * - horizontal accuracy improved significantly (at least 25% tighter and >= 5 m better),
+     * - or at least [SAVE_MIN_INTERVAL_MS] (30 s) elapsed since the last save.
+     */
+    fun shouldPersistLocation(
+        lat: Double,
+        lon: Double,
+        acc: Float,
+        source: String,
+        nowMs: Long,
+        lastLat: Double,
+        lastLon: Double,
+        lastAcc: Float,
+        lastSource: String,
+        lastSavedAtMs: Long
+    ): Boolean {
+        if (!Reliability.coordinates(lat, lon)) return false
+        if (lastSavedAtMs <= 0L || lastLat.isNaN() || lastLon.isNaN()) return true
+        val moved = kotlin.math.abs(lastLat - lat) > 0.002 || kotlin.math.abs(lastLon - lon) > 0.002
+        if (moved) return true
+        if (lastSource != source) return true
+        val accImproved = acc.isFinite() && acc > 0f &&
+            (!lastAcc.isFinite() || lastAcc <= 0f || (lastAcc - acc >= 5f && acc <= lastAcc * 0.75f))
+        if (accImproved) return true
+        return nowMs - lastSavedAtMs >= SAVE_MIN_INTERVAL_MS
+    }
 
     fun save(ctx: Context, lat: Double, lon: Double, label: String, source: String, verifiedAt: Long) {
         if (!Reliability.coordinates(lat, lon)) return
