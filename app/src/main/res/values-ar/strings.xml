@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">سهل للقبلة</string>
-    <string name="widget_desc">اتجاه القبلة والمسافة إلى مكة وموعد تعامد الشمس القادم</string>
+    <string name="widget_desc">اتجاه القبلة، والمسافة إلى مكة، وموعد تعامد الشمس القادم</string>
+    <string name="union_short_label">القبلة</string>
+    <string name="union_title">اتحاد سهل</string>
+    <string name="union_download">تنزيل %1$s</string>
+    <string name="union_downloading">جارٍ تنزيل %1$s…</string>
 </resources>
