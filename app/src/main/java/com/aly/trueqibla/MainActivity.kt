@@ -1469,7 +1469,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/AliSherif1309/SahlQibla"))) } catch (_: Exception) {}
             }
         })
-        settingsView.addView(sectionTitle(t("Sahl Union", "اتحاد سهل")))
+        settingsView.addView(sectionTitle(getString(R.string.union_title)))
         settingsView.addView(SahlUnionApps.strip(this, MUTED))
     }
 
