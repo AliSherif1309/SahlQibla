@@ -2,4 +2,8 @@
 <resources>
     <string name="app_name">Sahl Qibla</string>
     <string name="widget_desc">Qibla bearing, distance to Makkah, and next Sun-over-Kaaba date</string>
+    <string name="union_short_label">Qibla</string>
+    <string name="union_title">Sahl Union</string>
+    <string name="union_download">Download %1$s</string>
+    <string name="union_downloading">Downloading %1$s…</string>
 </resources>
