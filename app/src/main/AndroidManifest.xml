@@ -16,6 +16,7 @@
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <queries>
+        <intent><action android:name="com.sahl.action.UNION_APP" /></intent>
         <package android:name="com.sahl.phone" />
         <package android:name="com.sahl.contacts" />
         <package android:name="com.sahl.messages" />
@@ -46,6 +47,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="com.sahl.action.UNION_APP" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="com.sahl.union.short_label" android:resource="@string/union_short_label" />
+            <meta-data android:name="com.sahl.union.order" android:value="58" />
         </activity>
         <receiver android:name=".UpdateCheckReceiver" android:exported="false" />
         <receiver android:name=".ReminderAlarmReceiver" android:exported="false" />
