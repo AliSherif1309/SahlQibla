@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.widget.RemoteViews
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -27,6 +29,26 @@ object Reminders {
     private fun arabic(ctx: Context): Boolean {
         val saved = ctx.getSharedPreferences("qibla", Context.MODE_PRIVATE).getString("lang", null)
         return if (saved != null) saved == "ar" else ctx.resources.configuration.locales[0].language == "ar"
+    }
+
+    private fun localizedContext(ctx: Context, ar: Boolean): Context {
+        val cfg = Configuration(ctx.resources.configuration)
+        cfg.setLocale(if (ar) Locale.forLanguageTag("ar") else Locale.ENGLISH)
+        return ctx.createConfigurationContext(cfg)
+    }
+
+    private fun buildRemoteViews(
+        ctx: Context,
+        layoutRes: Int,
+        badge: String,
+        timeLabel: String,
+        title: String,
+        body: String
+    ): RemoteViews = RemoteViews(ctx.packageName, layoutRes).apply {
+        setTextViewText(R.id.sahl_notif_badge, badge)
+        setTextViewText(R.id.sahl_notif_time, timeLabel)
+        setTextViewText(R.id.sahl_notif_title, title)
+        setTextViewText(R.id.sahl_notif_body, body)
     }
 
     private fun pending(ctx: Context, code: Int, ev: Long, kind: String): PendingIntent {
@@ -54,6 +76,7 @@ object Reminders {
     fun notify(ctx: Context, ev: Long, kind: String) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         val ar = arabic(ctx)
+        val lctx = localizedContext(ctx, ar)
         nm.createNotificationChannel(SahlCore.chimeChannel(ctx, CHANNEL,
             if (ar) "الشمس فوق الكعبة" else "Sun over the Kaaba", NotificationManager.IMPORTANCE_DEFAULT))
         val time = DateTimeFormatter.ofPattern("HH:mm", Locale.US).format(Instant.ofEpochMilli(ev).atZone(ZoneId.systemDefault()))
@@ -64,11 +87,20 @@ object Reminders {
             ar -> "الساعة $time (بعد 15 دقيقة) تكون الشمس فوق الكعبة. ظل أي شيء عمودي يشير بعكس اتجاه القبلة تمامًا."
             else -> "At $time (in 15 minutes) the sun is over the Kaaba. Any vertical shadow will point exactly away from the Qibla."
         }
+        val badge = lctx.getString(R.string.notif_qibla_badge)
+        val timeLabel = lctx.getString(
+            if (kind == "eve") R.string.notif_qibla_time_eve else R.string.notif_qibla_time_soon,
+            time
+        )
+        val collapsed = buildRemoteViews(ctx, R.layout.sahl_notif_reminder_collapsed, badge, timeLabel, title, text)
+        val expanded = buildRemoteViews(ctx, R.layout.sahl_notif_reminder_expanded, badge, timeLabel, title, text)
         val open = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n = SahlNotif.apply(ctx, Notification.Builder(ctx, CHANNEL))
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setStyle(Notification.DecoratedCustomViewStyle())
+            .setCustomContentView(collapsed)
+            .setCustomBigContentView(expanded)
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()

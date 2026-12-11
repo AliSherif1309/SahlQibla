@@ -6,4 +6,7 @@
     <string name="union_title">اتحاد سهل</string>
     <string name="union_download">تنزيل %1$s</string>
     <string name="union_downloading">جارٍ تنزيل %1$s…</string>
+    <string name="notif_qibla_badge">تذكير القبلة</string>
+    <string name="notif_qibla_time_eve">غدًا · %1$s</string>
+    <string name="notif_qibla_time_soon">بعد 15 دقيقة · %1$s</string>
 </resources>

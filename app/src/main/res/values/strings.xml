@@ -6,4 +6,7 @@
     <string name="union_title">Sahl Union</string>
     <string name="union_download">Download %1$s</string>
     <string name="union_downloading">Downloading %1$s…</string>
+    <string name="notif_qibla_badge">Qibla Reminder</string>
+    <string name="notif_qibla_time_eve">Tomorrow · %1$s</string>
+    <string name="notif_qibla_time_soon">In 15 min · %1$s</string>
 </resources>
