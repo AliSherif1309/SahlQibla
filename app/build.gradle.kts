@@ -16,10 +16,8 @@ android {
         applicationId = "com.sahl.qibla"
         minSdk = 26
         targetSdk = 35
-        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        // Keep 100 + run so upgrades from earlier 2.x (build-20..22) builds never downgrade versionCode.
-        versionCode = 100 + run
-        versionName = "2.$run"
+        versionCode = 149
+        versionName = "2.49"
     }
 
     signingConfigs {
