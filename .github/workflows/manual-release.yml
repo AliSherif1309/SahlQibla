@@ -1,0 +1,116 @@
+name: Manual Release (Zero Quota)
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Re-upload APK even if tag v<versionName> already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish APK
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Read version and check existing release
+        id: version
+        env:
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          VERSION_NAME=$(grep -m1 -E '^\s*versionName\s*=' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 -E '^\s*versionCode\s*=' app/build.gradle.kts | sed -E 's/.*=\s*([0-9]+).*/\1/')
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "::error::Failed to parse versionName/versionCode from app/build.gradle.kts"
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          APK_NAME="SahlQibla-v${VERSION_NAME}.apk"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Parsed versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, tag=${TAG}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [ "${FORCE_RELEASE}" != "true" ]; then
+              echo "Release ${TAG} already exists and force_release is false; skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release ${TAG} already exists, but force_release=true; rebuilding and replacing asset."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java 17 (no cache)
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Decode signing keystore
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "::error::Missing KEYSTORE_B64 or KEYSTORE_PASS secret."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "SIGNING_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: Test and build signed release APK (no cache)
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASS }}
+          SIGNING_KEY_ALIAS: sahl
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEYSTORE_PASS }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+        run: |
+          chmod +x ./gradlew
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          BUILD_TOOLS_DIR=$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$APK_NAME"
+          python3 tools/prepare_thmanyah.py --check-apk "$APK_NAME"
+          python3 scripts/make_update_manifest.py "$APK_NAME" app/build/outputs/apk/release/output-metadata.json update.json
+          sha256sum "$APK_NAME" > SHA256SUMS.txt
+
+      - name: Publish to GitHub Releases
+        if: steps.version.outputs.should_build == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+          RELEASE_EXISTS: ${{ steps.version.outputs.exists }}
+        run: |
+          if [ "${RELEASE_EXISTS}" = "true" ]; then
+            gh release upload "${TAG}" "${APK_NAME}" update.json SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" "${APK_NAME}" update.json SHA256SUMS.txt \
+              --title "Sahl Qibla v${VERSION_NAME}" \
+              --notes "[skip ci] Remote signed release from main."
+          fi
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"

@@ -37,19 +37,19 @@ object SahlUi {
 
     /** Light/dark surface and ink tokens. */
     class Palette(val dark: Boolean) {
-        val bg = if (dark) 0xFF0F1513.toInt() else 0xFFF4F1EA.toInt()
-        val surface = if (dark) 0xFF18211E.toInt() else 0xFFFFFFFF.toInt()
+        val bg = if (dark) 0xFF091E18.toInt() else 0xFFF4F1EA.toInt()
+        val surface = if (dark) 0xFF0E2A22.toInt() else 0xFFFFFFFF.toInt()
         val ink = if (dark) 0xFFE9EEEB.toInt() else 0xFF1D2421.toInt()
         val muted = if (dark) 0xFF9AA7A1.toInt() else 0xFF68716C.toInt()
-        val ring = if (dark) 0xFF2A3531.toInt() else 0xFFD9D4C8.toInt()
-        val green = if (dark) EMERALD_LIGHT else EMERALD
-        val greenSoft = if (dark) 0xFF16342A.toInt() else 0xFFE2F2EA.toInt()
-        val gold = GOLD
-        val goldSoft = if (dark) 0xFF3A3015.toInt() else 0xFFFFF4D6.toInt()
-        val orange = if (dark) 0xFFE7A15B.toInt() else 0xFFB5621A.toInt()
-        val orangeSoft = if (dark) 0xFF3A2A18.toInt() else 0xFFFBEEDD.toInt()
-        val red = if (dark) 0xFFEF7B7B.toInt() else 0xFFB23A3A.toInt()
-        val redSoft = if (dark) 0xFF3A1D1D.toInt() else 0xFFF8E3E3.toInt()
+        val ring = if (dark) 0xFF1D3D33.toInt() else 0xFFD9D4C8.toInt()
+        val green = if (dark) 0xFF1FD199.toInt() else EMERALD
+        val greenSoft = if (dark) 0xFF12352A.toInt() else 0xFFE2F2EA.toInt()
+        val gold = 0xFFE5BC54.toInt()
+        val goldSoft = if (dark) 0xFF2E2612.toInt() else 0xFFFFF4D6.toInt()
+        val orange = if (dark) 0xFFE5BC54.toInt() else 0xFFB5621A.toInt()
+        val orangeSoft = if (dark) 0xFF2E2612.toInt() else 0xFFFBEEDD.toInt()
+        val red = if (dark) 0xFFE5534B.toInt() else 0xFFB23A3A.toInt()
+        val redSoft = if (dark) 0xFF381B1B.toInt() else 0xFFF8E3E3.toInt()
     }
 
     /** Status tones for [statusPill]. */
