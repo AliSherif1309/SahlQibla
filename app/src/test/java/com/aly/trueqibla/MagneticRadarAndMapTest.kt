@@ -77,7 +77,149 @@ class MagneticRadarAndMapTest {
         assertEquals(MagneticCleanlinessRadar.Coaching.VERIFIED, verified.coaching)
     }
 
+    @Test
+    fun strictDualGateEnforcesAccuracyHighAndCleanFieldAndStability() {
+        val horizNt = 35_000f
+        val cleanQuality = CompassLockEngine.evaluateQuality(
+            se = 0.02,
+            de = 1.0,
+            horizontalStrengthNt = horizNt,
+            magAccuracy = CompassLockEngine.ACCURACY_MEDIUM,
+            fusedVsRawDeg = 0.5,
+            turnRateDegPerSec = 0.0
+        )
+        assertEquals(CompassLockEngine.FieldQuality.GOOD, cleanQuality)
+
+        // 1. ACCURACY_MEDIUM + clean µT => NOT Green!
+        assertFalse(
+            CompassLockEngine.isStrictGreenLock(
+                quality = cleanQuality,
+                magAccuracy = CompassLockEngine.ACCURACY_MEDIUM,
+                rotAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                headingStable = true
+            )
+        )
+        // ACCURACY_LOW + clean µT => NOT Green!
+        assertFalse(
+            CompassLockEngine.isStrictGreenLock(
+                quality = cleanQuality,
+                magAccuracy = CompassLockEngine.ACCURACY_LOW,
+                rotAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                headingStable = true
+            )
+        )
+        // Clean µT without strictGreenVerified prompts figure-8 calibration, NEVER CLEAN/VERIFIED
+        val radar = MagneticCleanlinessRadar()
+        val medSnap = radar.update(43.2f, 43.8f, strictGreenVerified = false, nowMs = 1_000L)!!
+        assertNotEquals(MagneticCleanlinessRadar.Level.CLEAN, medSnap.level)
+        assertEquals(MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED, medSnap.coaching)
+
+        // 2. ACCURACY_HIGH + dirty µT => NOT Green!
+        val dirtyQuality = CompassLockEngine.evaluateQuality(
+            se = 0.22,
+            de = 12.0,
+            horizontalStrengthNt = horizNt,
+            magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+            fusedVsRawDeg = 0.5,
+            turnRateDegPerSec = 0.0
+        )
+        assertEquals(CompassLockEngine.FieldQuality.BAD, dirtyQuality)
+        assertFalse(
+            CompassLockEngine.isStrictGreenLock(
+                quality = dirtyQuality,
+                magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                rotAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                headingStable = true
+            )
+        )
+
+        // 3. ACCURACY_HIGH + clean µT + active interference spike => NOT Green!
+        assertFalse(CompassLockEngine.isHeadingStable(activeInterferenceSpike = true, fusedVsRawDeg = 1.0))
+        assertFalse(
+            CompassLockEngine.isStrictGreenLock(
+                quality = cleanQuality,
+                magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                rotAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                headingStable = false
+            )
+        )
+
+        // 4. ACCURACY_HIGH + clean µT + stable heading => GREEN!
+        assertTrue(CompassLockEngine.isHeadingStable(activeInterferenceSpike = false, fusedVsRawDeg = 1.5))
+        assertTrue(
+            CompassLockEngine.isStrictGreenLock(
+                quality = cleanQuality,
+                magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                rotAccuracy = CompassLockEngine.ACCURACY_HIGH,
+                headingStable = true
+            )
+        )
+    }
+
     // --------------------------------------------------------- VerifiedGreenGyroHold
+
+    @Test
+    fun gyroHoldRefusesAnchorBelowHighAccuracyAndInvalidatesOnCalibrationDrop() {
+        val hold = VerifiedGreenGyroHold()
+
+        // MEDIUM accuracy MUST NOT anchor gyro hold even with clean field
+        val medAnchor = hold.onVerifiedGreen(
+            offsetDeg = 20.0,
+            gyroHeadingDeg = 100.0,
+            nowMs = 1_000L,
+            magAccuracy = CompassLockEngine.ACCURACY_MEDIUM,
+            strictGreenVerified = true
+        )
+        assertEquals(VerifiedGreenGyroHold.State.INACTIVE, medAnchor.state)
+        assertFalse(medAnchor.isGreenTrustworthy)
+
+        // Anchoring with ACCURACY_HIGH succeeds
+        val highAnchor = hold.onVerifiedGreen(
+            offsetDeg = 20.0,
+            gyroHeadingDeg = 100.0,
+            nowMs = 2_000L,
+            magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+            strictGreenVerified = true
+        )
+        assertEquals(VerifiedGreenGyroHold.State.LIVE_GREEN, highAnchor.state)
+        assertEquals(120.0, highAnchor.headingDeg!!, 1e-6)
+
+        // Calibration drop to MEDIUM immediately invalidates hold (never masks calibration loss as Green)
+        val dropped = hold.onNonGreenFrame(
+            gyroHeadingDeg = 110.0,
+            deltaUt = 2.0f,
+            nowMs = 3_000L,
+            magAccuracy = CompassLockEngine.ACCURACY_MEDIUM
+        )
+        assertEquals(VerifiedGreenGyroHold.State.INVALIDATED_CALIBRATION, dropped.state)
+        assertFalse(dropped.isGreenTrustworthy)
+        assertNull(dropped.headingDeg)
+    }
+
+    @Test
+    fun gyroHoldYawDeltaSignAndImmediateDivergenceResyncOver3Deg() {
+        val hold = VerifiedGreenGyroHold()
+        // Anchor: trueHeading = 250°, gyroHeading = 200° => offset = +50°
+        val anchor = hold.onVerifiedGreen(offsetDeg = 50.0, gyroHeadingDeg = 200.0, nowMs = 1_000L)
+        assertEquals(250.0, anchor.headingDeg!!, 1e-6)
+
+        // Clockwise yaw rotation (+30°): gyroHeading 200° -> 230° => held heading MUST increase to 280° (+30°)
+        val cw = hold.onNonGreenFrame(gyroHeadingDeg = 230.0, deltaUt = 5.0f, nowMs = 2_000L)
+        assertEquals(VerifiedGreenGyroHold.State.GYRO_HOLDING, cw.state)
+        assertEquals(280.0, cw.headingDeg!!, 1e-6)
+
+        // Counter-clockwise yaw rotation (-45° from 230° -> 185°): held heading MUST decrease to 235°
+        val ccw = hold.onNonGreenFrame(gyroHeadingDeg = 185.0, deltaUt = 5.0f, nowMs = 2_500L)
+        assertEquals(235.0, ccw.headingDeg!!, 1e-6)
+
+        // Clean ACCURACY_HIGH mag reading within <= 3° (237.5° vs 235.0° = 2.5°) does NOT trigger divergence resync
+        assertFalse(hold.checkDivergence(cleanHighAccTrueHeadingDeg = 237.5, gyroHeadingDeg = 185.0, isCleanHighAcc = true))
+        assertEquals(VerifiedGreenGyroHold.State.GYRO_HOLDING, hold.state)
+
+        // Clean ACCURACY_HIGH mag reading diverging > 3° (258.0° vs 235.0° = 23°) IMMEDIATELY disables/resyncs hold!
+        assertTrue(hold.checkDivergence(cleanHighAccTrueHeadingDeg = 258.0, gyroHeadingDeg = 185.0, isCleanHighAcc = true))
+        assertEquals(VerifiedGreenGyroHold.State.RESYNCED_DIVERGENCE, hold.state)
+    }
 
     @Test
     fun gyroHoldActivatesOnlyAfterVerifiedGreenAndExpiresAt12s() {
@@ -173,5 +315,41 @@ class MagneticRadarAndMapTest {
         val midnightMs = Instant.parse("2026-06-21T21:00:00Z").toEpochMilli()
         val nightCue = QiblaMapMath.daytimeSolarCue(midnightMs, dohaLat, dohaLon)
         assertNull(nightCue)
+    }
+
+    @Test
+    fun qiblaBearingAndDistanceForDohaAndGlobalCitiesMatchCompassAndMap() {
+        // Doha (25.25°N, 51.55°E): Qibla bearing ≈ 252.8°, distance ≈ 1,270 km
+        val dohaBearing = Astro.qibla(25.25, 51.55)
+        val dohaDistKm = Astro.distanceKm(25.25, 51.55)
+        assertEquals(252.8, dohaBearing, 0.3)
+        assertEquals(1270.0, dohaDistKm, 15.0)
+        assertEquals(dohaBearing, QiblaMapMath.qiblaBearing(25.25, 51.55), 1e-9)
+
+        // New York (40.7128°N, -74.0060°W): Qibla bearing ≈ 58.5° ENE, distance ≈ 10,300 km
+        val nyBearing = Astro.qibla(40.7128, -74.0060)
+        val nyDistKm = Astro.distanceKm(40.7128, -74.0060)
+        assertEquals(58.5, nyBearing, 0.5)
+        assertEquals(10_300.0, nyDistKm, 50.0)
+        assertEquals(nyBearing, QiblaMapMath.qiblaBearing(40.7128, -74.0060), 1e-9)
+
+        // Tokyo (35.6762°N, 139.6503°E): Qibla bearing ≈ 293.0° WNW, distance ≈ 9,480 km
+        val tokyoBearing = Astro.qibla(35.6762, 139.6503)
+        val tokyoDistKm = Astro.distanceKm(35.6762, 139.6503)
+        assertEquals(293.0, tokyoBearing, 0.5)
+        assertEquals(9_480.0, tokyoDistKm, 50.0)
+        assertEquals(tokyoBearing, QiblaMapMath.qiblaBearing(35.6762, 139.6503), 1e-9)
+    }
+
+    @Test
+    fun northCompassNeedleRotationMatchesCameraBearingSign() {
+        // North-up (camera bearing 0°): needle points straight up (0°)
+        assertEquals(0f, NorthCompassButton.needleRotationDeg(0f), 1e-6f)
+        // Camera rotated clockwise to face East (+90°): geographic North is to the left (-90°)
+        assertEquals(-90f, NorthCompassButton.needleRotationDeg(90f), 1e-6f)
+        // Camera rotated to face South (+180°): geographic North is straight down (-180°)
+        assertEquals(-180f, NorthCompassButton.needleRotationDeg(180f), 1e-6f)
+        // Camera facing Doha Qibla (~252.8°): geographic North is rotated -252.8° (+107.2° clockwise)
+        assertEquals(-252.8f, NorthCompassButton.needleRotationDeg(252.8f), 1e-4f)
     }
 }

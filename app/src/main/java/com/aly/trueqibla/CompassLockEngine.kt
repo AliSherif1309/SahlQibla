@@ -42,6 +42,39 @@ class CompassLockEngine {
         const val ROT_ACC_HARD_BLOCK_DEG = 25.0
         const val ROT_ACC_CORROB_FUSED_VS_RAW_MAX_DEG = 2.5
 
+        const val MAX_FUSED_VS_RAW_STABLE_DEG = 10.0
+        const val SPIKE_SE_THRESHOLD = 0.15
+
+        /**
+         * Strict zero-compromise dual-gate for a verified Green Qibla lock.
+         *
+         * NEVER lets magnetic magnitude cleanliness weaken Android's magnetometer calibration
+         * requirement: ALL three conditions must hold simultaneously:
+         *  1. Magnetometer accuracy == [ACCURACY_HIGH] (LOW or MEDIUM is NEVER Green)
+         *  2. Magnetic field quality == [FieldQuality.GOOD] (magnitude & dip within Earth baseline)
+         *  3. Heading stability == true (no active interference spike or fused-vs-raw divergence)
+         */
+        fun isStrictGreenLock(
+            quality: FieldQuality,
+            magAccuracy: Int,
+            rotAccuracy: Int = ACCURACY_HIGH,
+            headingStable: Boolean = true
+        ): Boolean {
+            return quality == FieldQuality.GOOD &&
+                magAccuracy == ACCURACY_HIGH &&
+                rotAccuracy >= ACCURACY_MEDIUM &&
+                headingStable
+        }
+
+        /** True when no recent raw magnitude spike occurred and fused/raw magnetometer headings agree. */
+        fun isHeadingStable(
+            activeInterferenceSpike: Boolean,
+            fusedVsRawDeg: Double
+        ): Boolean {
+            if (activeInterferenceSpike) return false
+            return !fusedVsRawDeg.isFinite() || fusedVsRawDeg <= MAX_FUSED_VS_RAW_STABLE_DEG
+        }
+
         fun evaluateQuality(
             se: Double,
             de: Double,

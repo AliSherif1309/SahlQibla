@@ -34,6 +34,8 @@ class QiblaView(context: Context) : View(context) {
     var faceColor: Int = Color.parseColor("#FBFAF7")
     var tickColor: Int = Color.parseColor("#B8B2A5")
     var markerColor: Int = Color.parseColor("#1D2421")
+    /** Optional upper bound in pixels so the dial fits comfortably on shorter screens without clipping bottom controls. */
+    var maxSizePx: Int = 0
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -47,7 +49,8 @@ class QiblaView(context: Context) : View(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
-        val s = if (h > 0) min(w, h) else w
+        var s = if (h > 0) min(w, h) else w
+        if (maxSizePx > 0) s = min(s, maxSizePx)
         setMeasuredDimension(s, s)
     }
 

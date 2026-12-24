@@ -162,7 +162,11 @@ class CalibrationView(context: Context) : View(context) {
             SensorManager.SENSOR_STATUS_ACCURACY_LOW -> if (arabic) "دقة الحساس: منخفضة" else "Sensor accuracy: Low"
             else -> if (arabic) "دقة الحساس: غير موثوقة" else "Sensor accuracy: Unreliable"
         }
-        text.color = if (accLabel >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM) green else gold
+        text.color = when (accLabel) {
+            SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> green
+            SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> gold
+            else -> red
+        }
         c.drawText(accStr, cx, 154f * d, text)
     }
 }

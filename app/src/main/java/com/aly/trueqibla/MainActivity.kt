@@ -31,6 +31,7 @@ import android.speech.tts.TextToSpeech
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.Surface
 import android.view.View
@@ -152,6 +153,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var fairSince = 0L
     private var lastGoodAt = 0L
     private var lastFuse = 0L
+    private var lastSpikeAt = 0L
     private var quality = Q.UNKNOWN
     private var aligned = false
     private var smX = Double.NaN
@@ -200,6 +202,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var sunCard: TextView
     private lateinit var globe: GlobeView
     private lateinit var matBtn: TextView
+    private lateinit var frameRoot: FrameLayout
     private lateinit var matOverlay: FrameLayout
     private lateinit var matDial: QiblaView
     private lateinit var matTv: TextView
@@ -332,7 +335,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(24))
+            setPadding(dp(16), dp(10), dp(16), dp(16))
             setBackgroundColor(BG)
             layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         }
@@ -381,37 +384,39 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             isClickable = true
             setOnClickListener { openLocationPicker() }
         }
-        root.addView(locBadge, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(locBadge, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // Mode toggle bar: Compass | Satellite Map | Magnet-Free Sun & Moon
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun styleModeTab(tv: TextView) {
+            tv.textSize = 12f
+            tv.setTypeface(tv.typeface, Typeface.BOLD)
+            tv.gravity = Gravity.CENTER
+            tv.maxLines = 1
+            tv.isSingleLine = true
+            tv.ellipsize = null
+            tv.setPadding(dp(6), dp(9), dp(6), dp(9))
+            tv.setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1, TypedValue.COMPLEX_UNIT_SP)
+            tv.isClickable = true
+        }
         modeCompassBtn = TextView(this).apply {
             text = t("Compass", "البوصلة")
-            textSize = 13f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-            isSingleLine = true
-            setPadding(dp(8), dp(9), dp(8), dp(9))
-            isClickable = true
+            styleModeTab(this)
             setOnClickListener { setActiveMode(map = false, shadow = false) }
         }
         modeMapBtn = TextView(this).apply {
             text = t("Map", "الخريطة")
-            textSize = 13f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-            isSingleLine = true
-            setPadding(dp(8), dp(9), dp(8), dp(9))
-            isClickable = true
+            styleModeTab(this)
             setOnClickListener { setActiveMode(map = true, shadow = false) }
         }
         modeShadowBtn = TextView(this).apply {
             text = t("Sun & Moon", "الشمس والقمر")
-            textSize = 13f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-            isSingleLine = true
-            setPadding(dp(8), dp(9), dp(8), dp(9))
-            isClickable = true
+            styleModeTab(this)
             setOnClickListener { setActiveMode(map = false, shadow = true) }
         }
-        modeRow.addView(modeCompassBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        modeRow.addView(modeMapBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        modeRow.addView(modeShadowBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        modeRow.addView(modeCompassBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.0f).apply { marginEnd = dp(5) })
+        modeRow.addView(modeMapBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 0.95f).apply { marginEnd = dp(5) })
+        modeRow.addView(modeShadowBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.35f))
         root.addView(modeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // Shadow Mode sub-bar: Sun vs Moon
@@ -573,24 +578,28 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             markerColor = INK
             arrowColor = GREEN
             ringColor = RING
+            maxSizePx = (resources.displayMetrics.heightPixels * 0.34f).toInt().coerceIn(dp(200), dp(290))
         }
-        root.addView(qView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(qView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(8)
+        })
 
         turnTv = TextView(this).apply {
-            textSize = 24f; setTypeface(typeface, Typeface.BOLD); setTextColor(INK); gravity = Gravity.CENTER
+            textSize = 23f; setTypeface(typeface, Typeface.BOLD); setTextColor(INK); gravity = Gravity.CENTER
         }
-        root.addView(turnTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(turnTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         statusTv = TextView(this).apply {
-            textSize = 15f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            textSize = 14.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setPadding(dp(12), dp(9), dp(12), dp(9))
         }
-        root.addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
-        // Live Hot / Cold Magnetic Cleanliness Meter (strict zero-compromise Green lock)
+        // Live Hot / Cold Magnetic Cleanliness Meter (strict read-only diagnostic alongside calibration pill)
         radarCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(14), dp(9), dp(14), dp(9))
             background = GradientDrawable().apply {
                 setColor(CARD_BG)
                 setStroke(dp(1), RING)
@@ -603,10 +612,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         meterTv = TextView(this).apply {
             textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(MUTED)
-            text = t("Magnetic Cleanliness", "نقاء المجال المغناطيسي")
+            text = t("Magnetic Field Cleanliness", "نقاء المجال المغناطيسي")
         }
         radarUtTv = TextView(this).apply {
-            textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(SAHL_GOLD)
+            textSize = 12f; setTypeface(typeface, Typeface.BOLD); setTextColor(SAHL_GOLD)
             gravity = Gravity.END
         }
         radarTopRow.addView(meterTv, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -615,10 +624,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         meter = MeterView(this).apply { trackColor = RING }
         radarCard.addView(meter, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
         radarCoachTv = TextView(this).apply {
-            textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(MUTED)
+            textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(MUTED)
         }
-        radarCard.addView(radarCoachTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
-        root.addView(radarCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        radarCard.addView(radarCoachTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(5) })
+        root.addView(radarCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // One-tap Sky Auto-Tune button (shown in Sun/Moon mode when body is visible & gyro available)
         skyTuneBtn = TextView(this).apply {
@@ -684,7 +693,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setOnClickListener { setMatMode(true) }
             setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GREEN, sizeDp = 20)
         }
-        root.addView(matBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        root.addView(matBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // Magnetic Cleanliness Meter is mounted above in radarCard
 
@@ -743,7 +752,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setOnClickListener { setMatMode(false) }
             addView(matCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
-        val frameRoot = FrameLayout(this).apply {
+        frameRoot = FrameLayout(this).apply {
             setBackgroundColor(BG)
             addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(matOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -797,14 +806,20 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun applyScrollableWindowInsets(container: View, scrollable: ScrollView, overlay: View) {
-        val baseBottom = dp(24)
+        val baseBottom = dp(16)
         container.setOnApplyWindowInsetsListener { v, insets ->
             val (il, it, ir, ib) = if (Build.VERSION.SDK_INT >= 30) {
                 val topMask = android.view.WindowInsets.Type.statusBars() or
                     android.view.WindowInsets.Type.displayCutout()
                 val topIns = insets.getInsets(topMask)
                 val navIns = insets.getInsets(android.view.WindowInsets.Type.navigationBars())
-                intArrayOf(max(topIns.left, navIns.left), topIns.top, max(topIns.right, navIns.right), navIns.bottom)
+                val imeIns = insets.getInsets(android.view.WindowInsets.Type.ime())
+                intArrayOf(
+                    max(topIns.left, navIns.left),
+                    topIns.top,
+                    max(topIns.right, navIns.right),
+                    max(navIns.bottom, imeIns.bottom)
+                )
             } else {
                 @Suppress("DEPRECATION")
                 intArrayOf(
@@ -814,19 +829,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     insets.systemWindowInsetBottom
                 )
             }
-            v.setPadding(il, it, ir, 0)
-            scrollable.setPadding(0, 0, 0, baseBottom + ib)
-            overlay.setPadding(0, 0, 0, ib)
+            v.setPadding(il, it, ir, ib)
+            scrollable.setPadding(0, 0, 0, baseBottom)
+            overlay.setPadding(0, 0, 0, 0)
             insets
         }
         container.requestApplyInsets()
     }
 
-    private fun setTextIcon(tv: TextView, startRes: Int? = null, endRes: Int? = null, tint: Int, sizeDp: Int = 20) {
+    private fun setTextIcon(tv: TextView, startRes: Int? = null, endRes: Int? = null, tint: Int, sizeDp: Int = 20, padDp: Int = 6) {
         val px = dp(sizeDp)
         val s = startRes?.let { getDrawable(it)?.mutate()?.apply { setBounds(0, 0, px, px); setTint(tint) } }
         val e = endRes?.let { getDrawable(it)?.mutate()?.apply { setBounds(0, 0, px, px); setTint(tint) } }
-        tv.compoundDrawablePadding = dp(6)
+        tv.compoundDrawablePadding = dp(padDp)
         tv.setCompoundDrawablesRelative(s, null, e, null)
     }
 
@@ -899,21 +914,21 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val mSel = mapMode
         val shSel = shadowMode && !mapMode
         modeCompassBtn.setTextColor(if (cSel) GREEN else MUTED)
-        setTextIcon(modeCompassBtn, startRes = R.drawable.ic_compass, tint = if (cSel) GREEN else MUTED, sizeDp = 17)
+        setTextIcon(modeCompassBtn, startRes = R.drawable.ic_compass, tint = if (cSel) GREEN else MUTED, sizeDp = 15, padDp = 4)
         modeCompassBtn.background = GradientDrawable().apply {
             setColor(if (cSel) GREEN_SOFT else Color.TRANSPARENT)
             setStroke(dp(1), if (cSel) GREEN else RING)
             cornerRadius = dp(12).toFloat()
         }
         modeMapBtn.setTextColor(if (mSel) SAHL_GOLD else MUTED)
-        setTextIcon(modeMapBtn, startRes = R.drawable.ic_map, tint = if (mSel) SAHL_GOLD else MUTED, sizeDp = 17)
+        setTextIcon(modeMapBtn, startRes = R.drawable.ic_map, tint = if (mSel) SAHL_GOLD else MUTED, sizeDp = 15, padDp = 4)
         modeMapBtn.background = GradientDrawable().apply {
             setColor(if (mSel) GOLD_SOFT else Color.TRANSPARENT)
             setStroke(dp(1), if (mSel) SAHL_GOLD else RING)
             cornerRadius = dp(12).toFloat()
         }
         modeShadowBtn.setTextColor(if (shSel) GOLD else MUTED)
-        setTextIcon(modeShadowBtn, startRes = R.drawable.ic_sun, tint = if (shSel) GOLD else MUTED, sizeDp = 17)
+        setTextIcon(modeShadowBtn, startRes = R.drawable.ic_sun, tint = if (shSel) GOLD else MUTED, sizeDp = 15, padDp = 4)
         modeShadowBtn.background = GradientDrawable().apply {
             setColor(if (shSel) GOLD_SOFT else Color.TRANSPARENT)
             setStroke(dp(1), if (shSel) GOLD else RING)
@@ -1066,7 +1081,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val fusedHeadingNow = currentHeading()
         val comparisonHeading = rawTrue ?: fusedHeadingNow
         val measuredTrim = if (rawTrue != null) Reliability.computeDeviceTrim(az, rawTrue) else null
-        val canSaveTrim = measuredTrim != null && calibrated() && matchOk && (qNow == Q.GOOD || qNow == Q.FAIR)
+        val canSaveTrim = measuredTrim != null && highAccuracyCalibrated() && matchOk && (qNow == Q.GOOD || qNow == Q.FAIR)
 
         fun applySessionLock() {
             tuner.setSunCalibrationActive(true)
@@ -1396,6 +1411,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private fun setMatMode(on: Boolean) {
         matMode = on
         matOverlay.visibility = if (on) View.VISIBLE else View.GONE
+        frameRoot.setBackgroundColor(if (on) Color.BLACK else BG)
         updateBackCallback()
         val lp = window.attributes
         lp.screenBrightness = if (on) 0.03f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -1697,7 +1713,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     /** Forget the current direction, Sun Calibration, and cached roomBias / spot history cleanly. */
     private fun resetFix() {
         offset = null; src = Src.NONE; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
-        anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L
+        anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L; lastSpikeAt = 0L
         prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
         rawMagHeading = null; rawMagAt = 0L
         lastStepCounterTotal = Float.NaN
@@ -2117,7 +2133,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 bStrength = lockEngine.filteredStrength
                 bDip = lockEngine.filteredDip
                 val expectedUt = MagneticCleanlinessRadar.expectedFieldUt(geo?.fieldStrength)
-                val strictGreenNow = src == Src.GOOD && evalQuality(now) == Q.GOOD && calibrated()
+                if (expectedUt > 1f && abs(b - expectedUt) / expectedUt >= CompassLockEngine.SPIKE_SE_THRESHOLD) {
+                    lastSpikeAt = now
+                }
+                val strictGreenNow = src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+                    quality = evalQuality(now),
+                    magAccuracy = magAccuracy,
+                    rotAccuracy = rotAccuracy,
+                    headingStable = isHeadingStable(now)
+                )
                 cleanlinessRadar.update(b.toFloat(), expectedUt, strictGreenNow, now)
                 if (rotSensor == null && gameSensor == null) fuse(now)
             }
@@ -2152,8 +2176,25 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         )
     }
 
-    private fun calibrated() = magAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM &&
+    /** Strict calibration gate for Green Qibla lock: requires Android SENSOR_STATUS_ACCURACY_HIGH. */
+    private fun highAccuracyCalibrated() = magAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_HIGH &&
         rotAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+
+    /** Relaxed calibration gate for non-green estimates only (NEVER grants Green lock). */
+    private fun mediumOrHigherCalibrated() = magAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM &&
+        rotAccuracy >= SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+
+    private fun isHeadingStable(now: Long): Boolean {
+        val activeSpike = Reliability.fresh(now, lastSpikeAt, 400L)
+        return CompassLockEngine.isHeadingStable(activeSpike, liveFusedVsRawDeg(now))
+    }
+
+    private fun sensorAccuracyLabel(): String = when (magAccuracy) {
+        SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> t("High", "عالية")
+        SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> t("Medium", "متوسطة")
+        SensorManager.SENSOR_STATUS_ACCURACY_LOW -> t("Low", "منخفضة")
+        else -> t("Unreliable", "غير موثوقة")
+    }
 
     private fun fuse(now: Long) {
         if (src == Src.SKY) {
@@ -2179,10 +2220,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val stillness = CompassTuner.stillnessWeight(turnRateDegPerSec)
         val follow = (1.0 - exp(-dt / 1.5)) * stillness
 
-        val goodAndCal = quality == Q.GOOD && calibrated()
-        val goodSettled = lockEngine.updateGoodLock(goodAndCal, now)
-        val usableFair = quality == Q.FAIR
-        if (goodAndCal) {
+        val stableNow = isHeadingStable(now)
+        val goodAndHighCal = CompassLockEngine.isStrictGreenLock(quality, magAccuracy, rotAccuracy, stableNow)
+        val goodSettled = lockEngine.updateGoodLock(goodAndHighCal, now)
+        val estCal = mediumOrHigherCalibrated()
+        val usableEst = quality == Q.FAIR || (quality == Q.GOOD && !goodAndHighCal)
+        if (goodAndHighCal) {
             fairSince = 0L
             val o = offset
             if (o == null || src != Src.GOOD) {
@@ -2191,32 +2234,56 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     src = Src.GOOD
                 }
             } else {
-                offset = Astro.norm180(o + follow * Astro.norm180(d - o))
+                val diverged = greenGyroHold.checkDivergence(trueH, gh, isCleanHighAcc = true) ||
+                    abs(Astro.norm180(d - o)) > VerifiedGreenGyroHold.MAX_DIVERGENCE_DEG
+                offset = if (diverged) {
+                    // Immediately resync to clean ACCURACY_HIGH magnetometer reading rather than holding a stale offset
+                    CompassLockEngine.resolveCleanGoodOffset(d)
+                } else {
+                    Astro.norm180(o + follow * Astro.norm180(d - o))
+                }
             }
             if (src == Src.GOOD && offset != null) {
-                greenGyroHold.onVerifiedGreen(offset!!, gh, now)
+                greenGyroHold.onVerifiedGreen(
+                    offsetDeg = offset!!,
+                    gyroHeadingDeg = gh,
+                    nowMs = now,
+                    magAccuracy = magAccuracy,
+                    strictGreenVerified = true
+                )
             }
             lastGoodAt = now
         } else {
             if (src == Src.GOOD) {
                 val holdDeltaUt = cleanlinessRadar.lastSnapshot?.deltaUt ?: 0f
-                val holdSt = greenGyroHold.onNonGreenFrame(gh, holdDeltaUt, now)
+                val holdSt = greenGyroHold.onNonGreenFrame(gh, holdDeltaUt, now, magAccuracy = magAccuracy)
                 if (holdSt.state == VerifiedGreenGyroHold.State.EXPIRED ||
                     holdSt.state == VerifiedGreenGyroHold.State.INVALIDATED_DISTORTION) {
                     expireHold()
+                } else if (holdSt.state == VerifiedGreenGyroHold.State.INVALIDATED_CALIBRATION) {
+                    greenGyroHold.reset()
+                    if (method == "strict" || !estCal) {
+                        expireHold()
+                    } else {
+                        src = Src.FAIR
+                    }
                 }
             }
             if (method == "strict") {
                 fairSince = 0L
-            } else if (usableFair && calibrated() && src == Src.NONE) {
+            } else if (usableEst && estCal && src == Src.NONE) {
                 if (fairSince == 0L) fairSince = now
                 if (now - fairSince > 700) { offset = d; src = Src.FAIR }
-            } else if (usableFair && calibrated() && src == Src.FAIR) {
+            } else if (usableEst && estCal && src == Src.FAIR) {
                 val o = offset ?: d
-                offset = Astro.norm180(o + follow * Astro.norm180(d - o))
-            } else if (!usableFair) fairSince = 0L
+                offset = if (abs(Astro.norm180(d - o)) > VerifiedGreenGyroHold.MAX_DIVERGENCE_DEG) {
+                    d
+                } else {
+                    Astro.norm180(o + follow * Astro.norm180(d - o))
+                }
+            } else if (!usableEst) fairSince = 0L
         }
-        if (goodAndCal || src == Src.FAIR && usableFair && calibrated()) anchorAt = now
+        if (goodAndHighCal || src == Src.FAIR && usableEst && estCal) anchorAt = now
         collectForAverage(d, gh, now)
     }
 
@@ -2234,7 +2301,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             bStrength = bStrength,
             bDip = bDip,
             turnRateDegPerSec = turnRateDegPerSec,
-            calibrated = calibrated(),
+            calibrated = highAccuracyCalibrated(),
             allowSoftDisturbed = false,
             nowMs = now,
             activeInterference = false
@@ -2276,12 +2343,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         if ((geo?.horizontalStrength ?: 0f) < 5000f) return null
         if (src == Src.GOOD && gameSensor != null && gh != null &&
+            highAccuracyCalibrated() &&
             Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
             greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING) {
-            val holdSt = greenGyroHold.onNonGreenFrame(gh, cleanlinessRadar.lastSnapshot?.deltaUt ?: 0f, now)
+            val holdSt = greenGyroHold.onNonGreenFrame(gh, cleanlinessRadar.lastSnapshot?.deltaUt ?: 0f, now, magAccuracy = magAccuracy)
             if (holdSt.isGreenTrustworthy && holdSt.headingDeg != null) return holdSt.headingDeg
-            expireHold()
-            return null
+            if (holdSt.state == VerifiedGreenGyroHold.State.INVALIDATED_CALIBRATION) {
+                greenGyroHold.reset()
+            } else {
+                expireHold()
+                return null
+            }
         }
         if (!Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS)) return null
         if (gameSensor != null) return if (gh != null && magHeading != null && o != null &&
@@ -2289,7 +2361,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             Reliability.fresh(now, anchorAt, Reliability.HOLD_MAX_AGE_MS)) Astro.norm360(gh + o) else null
         val mh = magHeading ?: return null
         val g = geo ?: return null
-        return if (calibrated() && (quality == Q.GOOD || quality == Q.FAIR && method != "strict")) {
+        val canDirect = (highAccuracyCalibrated() && quality == Q.GOOD) ||
+            (mediumOrHigherCalibrated() && (quality == Q.GOOD || quality == Q.FAIR) && method != "strict")
+        return if (canDirect) {
             Reliability.applyDeviceTrim(Reliability.trueHeading(mh, g.declination.toDouble()), deviceTrimDeg)
         } else null
     }
@@ -2570,7 +2644,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setTextIcon(kaabaTestBtn, startRes = if (kaabaTestMode) R.drawable.ic_close else R.drawable.ic_flask, tint = GOLD, sizeDp = 18)
         }
 
-        // Live Hot / Cold Magnetic Cleanliness Radar (STRICT zero-compromise Green lock)
+        // Live Hot / Cold Magnetic Field Cleanliness Card (strictly read-only diagnostic vs Earth baseline)
         val radarSnap = cleanlinessRadar.lastSnapshot
         val showRadar = src != Src.SKY
         radarCard.visibility = if (showRadar) View.VISIBLE else View.GONE
@@ -2583,22 +2657,25 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 meter.fraction = radarSnap.cleanlinessFraction
                 meter.barColor = radarColor
-                meterTv.text = t("Magnetic Cleanliness", "نقاء المجال المغناطيسي")
+                meterTv.text = t("Magnetic Field Cleanliness", "نقاء المجال المغناطيسي")
                 meterTv.setTextColor(radarColor)
                 val measTxt = String.format(Locale.US, "%.1f", radarSnap.measuredUt)
+                val expTxt = String.format(Locale.US, "%.1f", radarSnap.expectedUt)
                 val deltaTxt = String.format(Locale.US, "%.1f", radarSnap.deltaUt)
-                radarUtTv.text = t("$measTxt µT · Δ $deltaTxt µT", "$measTxt µT · فرق $deltaTxt µT")
+                radarUtTv.text = t("$measTxt / $expTxt µT · Δ $deltaTxt", "$measTxt / $expTxt µT · فرق $deltaTxt")
                 radarUtTv.setTextColor(radarColor)
                 radarCoachTv.setTextColor(radarColor)
                 radarCoachTv.text = when (radarSnap.coaching) {
                     MagneticCleanlinessRadar.Coaching.VERIFIED ->
-                        t("Field clean — Qibla accurate", "المجال صافي — القبلة دقيقة")
+                        t("Field matches Earth's baseline", "المجال مطابق للمعدل الطبيعي للأرض")
+                    MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED ->
+                        t("Field near baseline — calibrate sensor (figure-8) to lock", "المجال قريب من الطبيعي — عايِر الحساس بشكل 8 للقفل")
                     MagneticCleanlinessRadar.Coaching.DROPPING ->
-                        t("Interference dropping — keep moving this way", "التشويش بيقل — كمّل في نفس الاتجاه")
+                        t("Interference dropping — keep moving this way", "التشويش ينخفض — واصل التحرك في هذا الاتجاه")
                     MagneticCleanlinessRadar.Coaching.CLOSER ->
-                        t("Metal/magnet closer — step back", "معدن قريب — ارجع خطوة")
+                        t("Interference rising — step back from metal", "التشويش يرتفع — تراجع خطوة عن المعادن")
                     MagneticCleanlinessRadar.Coaching.MOVE_AWAY ->
-                        t("Move slightly away from metal or magnets", "ابعد خطوة عن المعدن أو المغناطيس")
+                        t("Magnetic disturbance detected — move away from metal", "يوجد تشويش مغناطيسي — ابتعد عن المعادن أو المغناطيس")
                 }
                 radarCard.background = GradientDrawable().apply {
                     setColor(CARD_BG)
@@ -2617,9 +2694,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         renderAverageBar()
 
-        // Calibration helper card
+        // Calibration helper card (shown whenever magnetometer is not HIGH accuracy, or interference/wobble detected)
         val tunedRes = tuner.lastResult
-        val needCalib = src != Src.SKY && magSensor != null && (quality == Q.BAD || !calibrated() || tunedRes.yawBiasDetected)
+        val highCal = highAccuracyCalibrated()
+        val needCalib = src != Src.SKY && magSensor != null && (quality == Q.BAD || !highCal || tunedRes.yawBiasDetected)
         calibCard.visibility = if (needCalib) View.VISIBLE else View.GONE
         if (needCalib && calibExpanded) {
             val expectedUt = (g?.fieldStrength ?: 0f) / 1000.0
@@ -2662,9 +2740,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     turnTv.text = t("Hold the phone flat", "أمسك الهاتف بشكل مستوٍ")
                     setStatus(t("Keep the screen facing up, away from metal and magnets.", "اجعل الشاشة لأعلى بعيدًا عن المعادن والمغناطيس."), ORANGE, ORANGE_SOFT)
                 }
-                !calibrated() -> {
+                !highCal -> {
                     turnTv.text = t("Calibrate the compass", "عايِر البوصلة")
-                    setStatus(t("Wave the phone slowly in a figure‑8 a few times.", "حرّك الهاتف ببطء على شكل الرقم 8 عدة مرات."), ORANGE, ORANGE_SOFT)
+                    val isLow = magAccuracy <= SensorManager.SENSOR_STATUS_ACCURACY_LOW
+                    val msg = if (magAccuracy != SensorManager.SENSOR_STATUS_ACCURACY_HIGH) {
+                        val accLbl = sensorAccuracyLabel()
+                        t("Sensor calibration: $accLbl — wave the phone in a figure-8 for High accuracy.",
+                          "معايرة الحساس: $accLbl — حرّك الهاتف على شكل 8 للوصول لدقة عالية.")
+                    } else {
+                        t("Compass heading uncertain — wave the phone in a figure-8 to calibrate.",
+                          "دقة اتجاه البوصلة غير مؤكدة — حرّك الهاتف على شكل 8 للمعايرة.")
+                    }
+                    setStatus(msg, if (isLow) RED else ORANGE, if (isLow) RED_SOFT else ORANGE_SOFT)
                 }
                 quality == Q.BAD && now - noFixSince > 8000 -> {
                     turnTv.text = t("Interference here", "يوجد تشويش هنا")
@@ -2697,9 +2784,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val h = Astro.norm360(Math.toDegrees(atan2(smY, smX)))
             val diff = Astro.norm180(q - h)
             val isSky = src == Src.SKY
-            val greenHoldActive = !isSky && src == Src.GOOD && greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING
-            val holding = !isSky && !greenHoldActive && (quality != Q.GOOD || !calibrated())
-            val trustworthy = !kaabaTestMode && (isSky || greenHoldActive || (!holding && src != Src.AVG && src != Src.FAIR))
+            val strictGreenLive = !isSky && src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+                quality = quality,
+                magAccuracy = magAccuracy,
+                rotAccuracy = rotAccuracy,
+                headingStable = isHeadingStable(now)
+            )
+            val greenHoldActive = !isSky && src == Src.GOOD && highCal && greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING
+            val holding = !isSky && !greenHoldActive && !strictGreenLive
+            val trustworthy = !kaabaTestMode && (isSky || greenHoldActive || strictGreenLive)
             val ok = abs(diff) <= 3.0 && trustworthy
             qView.qiblaRel = diff.toFloat()
             matDial.qiblaRel = diff.toFloat()
@@ -2781,35 +2874,47 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 greenHoldActive -> {
                     val holdRemSec = max(1L, (VerifiedGreenGyroHold.HOLD_DURATION_MS - (now - lastGoodAt)) / 1000L)
                     setStatus(
-                        t("Verified Qibla — gyro steady (${holdRemSec}s)$gpsNote$trimNote$updatingLocNote",
-                          "القبلة دقيقة — تثبيت الجيروسكوب (${holdRemSec} ث)$gpsNote$trimNote$updatingLocNote"),
+                        t("Sensor calibration: High — gyro steady (${holdRemSec}s)$gpsNote$trimNote$updatingLocNote",
+                          "معايرة الحساس: عالية — تثبيت الجيروسكوب (${holdRemSec} ث)$gpsNote$trimNote$updatingLocNote"),
                         GREEN, GREEN_SOFT, R.drawable.ic_check
                     )
                 }
-                quality == Q.UNKNOWN -> setStatus(t("Recent reference only — field checks unavailable; direction may drift.",
-                    "مرجع حديث فقط — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
-                !calibrated() -> setStatus(t("Holding the last good direction. Wave the phone in a figure‑8 to recalibrate the compass.",
-                                             "يتم الاحتفاظ باتجاه حديث قد ينحرف. حرّك الهاتف على شكل الرقم 8 لإعادة معايرة البوصلة.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                !highCal -> {
+                    val isLow = magAccuracy <= SensorManager.SENSOR_STATUS_ACCURACY_LOW
+                    val msg = if (magAccuracy != SensorManager.SENSOR_STATUS_ACCURACY_HIGH) {
+                        val accLbl = sensorAccuracyLabel()
+                        t("Sensor calibration: $accLbl — wave phone in a figure-8 to reach High accuracy.$gpsNote$trimNote$updatingLocNote",
+                          "معايرة الحساس: $accLbl — حرّك الهاتف على شكل 8 للوصول لدقة عالية.$gpsNote$trimNote$updatingLocNote")
+                    } else {
+                        t("Compass heading uncertain — wave phone in a figure-8 to calibrate.$gpsNote$trimNote$updatingLocNote",
+                          "دقة اتجاه البوصلة غير مؤكدة — حرّك الهاتف على شكل 8 للمعايرة.$gpsNote$trimNote$updatingLocNote")
+                    }
+                    setStatus(msg, if (isLow) RED else ORANGE, if (isLow) RED_SOFT else ORANGE_SOFT)
+                }
+                quality == Q.UNKNOWN -> setStatus(t("Sensor calibration: High — magnetic checks unavailable; direction may drift.",
+                    "معايرة الحساس: عالية — فحص المجال غير متاح وقد ينحرف الاتجاه.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 quality == Q.BAD -> {
                     val mins = (now - lastGoodAt) / 60000
-                    setStatus(t("Interference here — the compass is being ignored. The gyroscope is holding a recent direction (may drift).",
-                                "يوجد تشويش هنا — تم تجاهل البوصلة، والجيروسكوب يحتفظ باتجاه حديث قد ينحرف.") +
-                        (if (lastGoodAt == 0L || mins >= 2) t(" Step to a clean spot (green bar) to refresh.", " انتقل إلى مكان نظيف (شريط أخضر) للتحديث.") else "") +
+                    setStatus(t("Sensor calibration: High — magnetic interference here; step away from metal.",
+                                "معايرة الحساس: عالية — يوجد تشويش مغناطيسي هنا، ابتعد عن المعادن.") +
+                        (if (lastGoodAt == 0L || mins >= 2) t(" Move to a clean spot to refresh.", " انتقل إلى مكان نظيف للتحديث.") else "") +
                         gpsNote + yawNote + trimNote + updatingLocNote,
                         ORANGE, ORANGE_SOFT)
                 }
-                approx && roomAverageEnabled -> setStatus(t("Approximate. Walk slowly around the room with the phone flat — auto-tuning across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS} spots).",
-                                      "تقريبي. امشِ ببطء في الغرفة والهاتف مستوٍ — جارٍ الضبط التلقائي عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS} أماكن).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
-                approx -> setStatus(t("Approximate — slight magnetic disturbance here. Step away from metal for a clean lock.",
-                                      "تقريبي — يوجد تشويش مغناطيسي بسيط هنا. ابتعد عن المعادن للحصول على قفل نظيف.") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                approx && roomAverageEnabled -> setStatus(t("Sensor calibration: High — approximate. Walk slowly across spots (${min(spots, CompassTuner.TARGET_SPOTS)} of ${CompassTuner.TARGET_SPOTS}).",
+                                      "معايرة الحساس: عالية — تقريبي. امشِ ببطء عبر الأماكن (${min(spots, CompassTuner.TARGET_SPOTS)} من ${CompassTuner.TARGET_SPOTS}).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                approx -> setStatus(t("Sensor calibration: High — slight disturbance here (estimate only).",
+                                      "معايرة الحساس: عالية — يوجد تشويش بسيط هنا (تقدير فقط).") + gpsNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 src == Src.AVG -> {
                     val spreadTxt = if (tunedRes.spreadDeg.isFinite()) " (±${f1(tunedRes.spreadDeg)}°)" else ""
                     setStatus(t("Auto-tuned room average from ${tunedRes.spots} spots$spreadTxt$gpsNote$yawNote$trimNote$updatingLocNote",
                                 "متوسط الغرفة المضبوط تلقائيًا من ${tunedRes.spots} أماكن$spreadTxt$gpsNote$yawNote$trimNote$updatingLocNote"), ORANGE, ORANGE_SOFT)
                 }
-                quality == Q.FAIR -> setStatus(t("Estimate — using a recent reference (small disturbance here now).",
-                                                 "تقدير — باستخدام مرجع حديث (يوجد تشويش بسيط هنا الآن).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
-                else -> setStatus(t("Field clean — Qibla accurate", "المجال صافي — القبلة دقيقة") + gpsNote + yawNote + trimNote + updatingLocNote, GREEN, GREEN_SOFT)
+                quality == Q.FAIR -> setStatus(t("Sensor calibration: High — estimate only (small disturbance here).",
+                                                 "معايرة الحساس: عالية — تقدير فقط (يوجد تشويش بسيط هنا).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                !strictGreenLive -> setStatus(t("Sensor calibration: High — stabilizing heading…",
+                                                "معايرة الحساس: عالية — جارٍ تثبيت الاتجاه…") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                else -> setStatus(t("Sensor calibration: High — compass locked", "معايرة الحساس: عالية — البوصلة دقيقة") + gpsNote + yawNote + trimNote + updatingLocNote, GREEN, GREEN_SOFT)
             }
         }
     }
