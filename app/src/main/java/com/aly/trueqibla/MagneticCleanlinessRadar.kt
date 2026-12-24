@@ -19,6 +19,7 @@ class MagneticCleanlinessRadar {
 
     enum class Coaching {
         VERIFIED,
+        CALIBRATE_NEEDED,
         DROPPING,
         CLOSER,
         MOVE_AWAY
@@ -42,6 +43,7 @@ class MagneticCleanlinessRadar {
         const val TREND_MIN_SPAN_MS = 300L
         const val TREND_MAX_HISTORY_MS = 1_500L
         const val TREND_THRESHOLD_UT = 1.2f
+        const val CLEAN_BASELINE_DELTA_UT = 4.0f
         const val MODERATE_DELTA_MAX_UT = 10.0f
         const val MAX_METER_DELTA_UT = 25.0f
 
@@ -132,6 +134,7 @@ class MagneticCleanlinessRadar {
 
         val coaching = when {
             strictGreenVerified -> Coaching.VERIFIED
+            smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT && trend == Trend.NEUTRAL -> Coaching.CALIBRATE_NEEDED
             trend == Trend.DROPPING -> Coaching.DROPPING
             trend == Trend.CLOSER -> Coaching.CLOSER
             else -> Coaching.MOVE_AWAY
@@ -161,14 +164,18 @@ class MagneticCleanlinessRadar {
 }
 
 /**
- * Short-term gyroscope hold that activates ONLY after a genuine, strict Green compass lock.
+ * Short-term gyroscope hold that activates ONLY after a genuine, strict Green compass lock
+ * (`SENSOR_STATUS_ACCURACY_HIGH` + clean Earth field + stable heading).
  *
- * Keeps the Qibla heading rock-steady for up to [HOLD_DURATION_MS] (~12 s) while the user rotates
- * their body to face Qibla without losing Green from a brief hand/body bump, and immediately
- * invalidates for re-verification if:
- *  1. The hold window expires (`elapsed > HOLD_DURATION_MS`), OR
- *  2. Strong magnetic distortion (`deltaUt >= SEVERE_DISTORTION_DELTA_UT`) persists continuously
- *     for at least [SEVERE_DISTORTION_PERSIST_MS].
+ * Safeguards:
+ *  1. NEVER anchors before [CompassLockEngine.ACCURACY_HIGH] and [strictGreenVerified] are confirmed.
+ *  2. Immediately invalidates ([State.INVALIDATED_CALIBRATION]) if magnetometer accuracy drops below
+ *     [CompassLockEngine.ACCURACY_HIGH] — never masks calibration loss as Green.
+ *  3. Immediately resyncs/disables ([State.RESYNCED_DIVERGENCE]) if the held gyro heading diverges
+ *     by more than [MAX_DIVERGENCE_DEG] (3°) from a clean [CompassLockEngine.ACCURACY_HIGH] magnetometer
+ *     reading, preventing stale offsets across heading changes.
+ *  4. Expires after [HOLD_DURATION_MS] (~12 s) or immediately invalidates when strong distortion
+ *     (`deltaUt >= SEVERE_DISTORTION_DELTA_UT`) persists for [SEVERE_DISTORTION_PERSIST_MS].
  */
 class VerifiedGreenGyroHold {
 
@@ -177,7 +184,9 @@ class VerifiedGreenGyroHold {
         LIVE_GREEN,
         GYRO_HOLDING,
         EXPIRED,
-        INVALIDATED_DISTORTION
+        INVALIDATED_DISTORTION,
+        INVALIDATED_CALIBRATION,
+        RESYNCED_DIVERGENCE
     }
 
     data class Status(
@@ -193,6 +202,14 @@ class VerifiedGreenGyroHold {
         const val HOLD_DURATION_MS = 12_000L
         const val SEVERE_DISTORTION_DELTA_UT = 18.0f
         const val SEVERE_DISTORTION_PERSIST_MS = 2_500L
+        const val MAX_DIVERGENCE_DEG = 3.0
+
+        /**
+         * Resolves true heading from clockwise-positive [gyroHeadingDeg] and [lockedOffsetDeg]
+         * (`trueHeading - gyroHeading`). A clockwise rotation `+Δθ` increases heading by `+Δθ`.
+         */
+        fun computeHeldHeading(gyroHeadingDeg: Double, lockedOffsetDeg: Double): Double =
+            Astro.norm360(gyroHeadingDeg + lockedOffsetDeg)
     }
 
     private var lockedOffsetDeg: Double? = null
@@ -210,9 +227,23 @@ class VerifiedGreenGyroHold {
 
     /**
      * Records a genuinely verified strict Green lock (`trueHeading - gyroHeading`).
-     * Call ONLY when [CompassLockEngine] strict Green criteria + calibration have settled.
+     * Strictly refuses to anchor unless [strictGreenVerified] is true AND
+     * [magAccuracy] == [CompassLockEngine.ACCURACY_HIGH].
      */
-    fun onVerifiedGreen(offsetDeg: Double, gyroHeadingDeg: Double, nowMs: Long): Status {
+    fun onVerifiedGreen(
+        offsetDeg: Double,
+        gyroHeadingDeg: Double,
+        nowMs: Long,
+        magAccuracy: Int = CompassLockEngine.ACCURACY_HIGH,
+        strictGreenVerified: Boolean = true
+    ): Status {
+        if (!strictGreenVerified || magAccuracy != CompassLockEngine.ACCURACY_HIGH) {
+            lockedOffsetDeg = null
+            lastGreenAtMs = 0L
+            severeDistortionSinceMs = 0L
+            state = State.INACTIVE
+            return Status(State.INACTIVE, null, 0L)
+        }
         if (!offsetDeg.isFinite() || !gyroHeadingDeg.isFinite()) {
             return Status(state, null, 0L)
         }
@@ -222,9 +253,36 @@ class VerifiedGreenGyroHold {
         state = State.LIVE_GREEN
         return Status(
             state = State.LIVE_GREEN,
-            headingDeg = Astro.norm360(gyroHeadingDeg + lockedOffsetDeg!!),
+            headingDeg = computeHeldHeading(gyroHeadingDeg, lockedOffsetDeg!!),
             remainingMs = HOLD_DURATION_MS
         )
+    }
+
+    /**
+     * Checks whether the held gyro heading has diverged by more than [MAX_DIVERGENCE_DEG] (3°)
+     * from a clean [CompassLockEngine.ACCURACY_HIGH] magnetometer true heading.
+     * If so, immediately clears the stale hold and returns `true` so the caller resyncs immediately.
+     */
+    fun checkDivergence(
+        cleanHighAccTrueHeadingDeg: Double?,
+        gyroHeadingDeg: Double?,
+        isCleanHighAcc: Boolean
+    ): Boolean {
+        val off = lockedOffsetDeg ?: return false
+        if (!isCleanHighAcc || cleanHighAccTrueHeadingDeg == null || gyroHeadingDeg == null ||
+            !cleanHighAccTrueHeadingDeg.isFinite() || !gyroHeadingDeg.isFinite()) {
+            return false
+        }
+        val heldHeading = computeHeldHeading(gyroHeadingDeg, off)
+        val divergence = abs(Astro.norm180(cleanHighAccTrueHeadingDeg - heldHeading))
+        if (divergence > MAX_DIVERGENCE_DEG) {
+            lockedOffsetDeg = null
+            lastGreenAtMs = 0L
+            severeDistortionSinceMs = 0L
+            state = State.RESYNCED_DIVERGENCE
+            return true
+        }
+        return false
     }
 
     /**
@@ -234,12 +292,21 @@ class VerifiedGreenGyroHold {
     fun onNonGreenFrame(
         gyroHeadingDeg: Double?,
         deltaUt: Float,
-        nowMs: Long
+        nowMs: Long,
+        magAccuracy: Int = CompassLockEngine.ACCURACY_HIGH
     ): Status {
         val off = lockedOffsetDeg
         if (off == null || lastGreenAtMs == 0L) {
             state = State.INACTIVE
             return Status(State.INACTIVE, null, 0L)
+        }
+
+        if (magAccuracy != CompassLockEngine.ACCURACY_HIGH) {
+            lockedOffsetDeg = null
+            lastGreenAtMs = 0L
+            severeDistortionSinceMs = 0L
+            state = State.INVALIDATED_CALIBRATION
+            return Status(State.INVALIDATED_CALIBRATION, null, 0L)
         }
 
         val elapsed = nowMs - lastGreenAtMs
@@ -272,7 +339,7 @@ class VerifiedGreenGyroHold {
         state = State.GYRO_HOLDING
         return Status(
             state = State.GYRO_HOLDING,
-            headingDeg = Astro.norm360(gyroHeadingDeg + off),
+            headingDeg = computeHeldHeading(gyroHeadingDeg, off),
             remainingMs = (HOLD_DURATION_MS - elapsed).coerceAtLeast(0L)
         )
     }

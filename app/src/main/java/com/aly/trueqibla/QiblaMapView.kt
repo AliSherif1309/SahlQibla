@@ -508,6 +508,42 @@ class QiblaMapView(context: Context) : View(context) {
         if (!bearing.isFinite()) return
 
         val (px, py) = latLonToScreen(pinLat, pinLon)
+        if (zoom < 10.0) {
+            // At regional/continental zoom, draw the true geodesic great-circle path to the Kaaba
+            val steps = 48
+            val geoPath = Path()
+            geoPath.moveTo(px, py)
+            var prevX = px
+            var prevY = py
+            val arrowSamples = ArrayList<Triple<Float, Float, Float>>()
+            var accumDist = 0f
+            val spacing = 68f * dens
+            for (i in 1..steps) {
+                val f = i.toDouble() / steps
+                val (gLat, gLon) = Astro.greatCirclePoint(pinLat, pinLon, Astro.KAABA_LAT, Astro.KAABA_LON, f)
+                val (sx, sy) = latLonToScreen(gLat, gLon)
+                geoPath.lineTo(sx, sy)
+                val segLen = hypot(sx - prevX, sy - prevY)
+                accumDist += segLen
+                if (accumDist >= spacing && i < steps) {
+                    val segAngle = Math.toDegrees(atan2((sx - prevX).toDouble(), -(sy - prevY).toDouble())).toFloat()
+                    arrowSamples.add(Triple(sx, sy, segAngle))
+                    accumDist = 0f
+                }
+                prevX = sx
+                prevY = sy
+            }
+            c.drawPath(geoPath, casingPaint)
+            c.drawPath(geoPath, beamPaint)
+            val arrowSize = 8.5f * dens
+            for ((ax, ay, deg) in arrowSamples) {
+                if (ax in -40f..(width + 40f) && ay in -40f..(height + 40f)) {
+                    drawArrowHead(c, ax, ay, deg, arrowSize)
+                }
+            }
+            return
+        }
+
         val screenAngleDeg = bearing - mapBearingDeg
         val rad = Math.toRadians(screenAngleDeg)
         val dirX = sin(rad).toFloat()
@@ -526,21 +562,25 @@ class QiblaMapView(context: Context) : View(context) {
             val ax = px + dirX * dist
             val ay = py + dirY * dist
             if (ax in -40f..(width + 40f) && ay in -40f..(height + 40f)) {
-                c.save()
-                c.translate(ax, ay)
-                c.rotate(screenAngleDeg.toFloat())
-                arrowPath.reset()
-                arrowPath.moveTo(0f, -arrowSize)
-                arrowPath.lineTo(arrowSize * 0.78f, arrowSize * 0.65f)
-                arrowPath.lineTo(0f, arrowSize * 0.25f)
-                arrowPath.lineTo(-arrowSize * 0.78f, arrowSize * 0.65f)
-                arrowPath.close()
-                c.drawPath(arrowPath, arrowStrokePaint)
-                c.drawPath(arrowPath, arrowFillPaint)
-                c.restore()
+                drawArrowHead(c, ax, ay, screenAngleDeg.toFloat(), arrowSize)
             }
             dist += spacing
         }
+    }
+
+    private fun drawArrowHead(c: Canvas, ax: Float, ay: Float, angleDeg: Float, arrowSize: Float) {
+        c.save()
+        c.translate(ax, ay)
+        c.rotate(angleDeg)
+        arrowPath.reset()
+        arrowPath.moveTo(0f, -arrowSize)
+        arrowPath.lineTo(arrowSize * 0.78f, arrowSize * 0.65f)
+        arrowPath.lineTo(0f, arrowSize * 0.25f)
+        arrowPath.lineTo(-arrowSize * 0.78f, arrowSize * 0.65f)
+        arrowPath.close()
+        c.drawPath(arrowPath, arrowStrokePaint)
+        c.drawPath(arrowPath, arrowFillPaint)
+        c.restore()
     }
 
     private fun drawSunCueIfDaytime(c: Canvas) {
@@ -674,6 +714,15 @@ class QiblaMapView(context: Context) : View(context) {
  * matching the current [QiblaMapView.mapBearingDeg].
  */
 class NorthCompassButton(context: Context) : View(context) {
+    companion object {
+        /**
+         * Canvas rotation (degrees clockwise) for the North needle so the red tip points
+         * directly toward Geographic North when the map camera is rotated by [mapBearingDeg].
+         * Example: when camera faces East (+90°), North is to the left (-90°).
+         */
+        fun needleRotationDeg(mapBearingDeg: Float): Float = -mapBearingDeg
+    }
+
     var mapBearingDeg: Float = 0f
         set(value) {
             if (abs(field - value) > 0.25f) {
@@ -720,7 +769,7 @@ class NorthCompassButton(context: Context) : View(context) {
 
         c.save()
         c.translate(cx, cy)
-        c.rotate(-mapBearingDeg)
+        c.rotate(needleRotationDeg(mapBearingDeg))
 
         val tip = r * 0.58f
         val halfW = r * 0.20f
