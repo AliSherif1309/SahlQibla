@@ -1,5 +1,6 @@
 package com.aly.trueqibla
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -43,8 +44,13 @@ class QiblaTileService : TileService() {
             )
             startActivityAndCollapse(pi)
         } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+            startLegacyTileActivity(intent)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startLegacyTileActivity(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 }
