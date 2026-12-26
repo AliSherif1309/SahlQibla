@@ -28,11 +28,10 @@
 
         <ImageView
             android:id="@+id/widget_kaaba_icon"
-            android:layout_width="20dp"
-            android:layout_height="20dp"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
             android:layout_marginEnd="6dp"
             android:src="@drawable/ic_kaaba"
-            android:tint="#F5C84C"
             android:contentDescription="@null" />
 
         <TextView
@@ -42,9 +41,10 @@
             android:layout_weight="1"
             android:text="—°"
             android:textColor="#F5C84C"
-            android:textSize="22sp"
+            android:textSize="18sp"
             android:textStyle="bold"
-            android:maxLines="1" />
+            android:maxLines="1"
+            android:ellipsize="end" />
     </LinearLayout>
 
     <TextView

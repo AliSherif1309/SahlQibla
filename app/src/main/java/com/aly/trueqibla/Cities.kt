@@ -89,6 +89,24 @@ object Cities {
         return (starts + contains).take(limit)
     }
 
+    /** Returns the closest offline city within [maxKm] of `(lat, lon)`, or null if none is nearby. */
+    fun nearestCity(ctx: Context, lat: Double, lon: Double, maxKm: Double = 50.0): City? {
+        if (!Reliability.coordinates(lat, lon)) return null
+        val list = all(ctx)
+        var best: City? = null
+        var bestKm = maxKm
+        for (c in list) {
+            // Fast bounding-box pre-filter (~0.5° ≈ 55 km latitude)
+            if (kotlin.math.abs(c.lat - lat) > 0.6 && maxKm <= 60.0) continue
+            val d = Astro.distanceBetweenKm(lat, lon, c.lat, c.lon)
+            if (d.isFinite() && d < bestKm) {
+                bestKm = d
+                best = c
+            }
+        }
+        return best
+    }
+
     fun loadSaved(ctx: Context): List<SavedPlace> {
         val raw = ctx.getSharedPreferences("qibla", Context.MODE_PRIVATE).getString(PREF_SAVED, null) ?: return emptyList()
         val out = ArrayList<SavedPlace>()

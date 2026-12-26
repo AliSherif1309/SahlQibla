@@ -101,6 +101,22 @@ object Reliability {
         return Astro.norm360(Math.toDegrees(atan2(east, north)))
     }
 
+    /**
+     * Elevation angle (degrees) of the phone's top edge above the horizon, computed from the
+     * rotation matrix's "up" vector (`up = [r[6], r[7], r[8]]`).
+     * 0° = flat on table, +90° = top edge pointed straight at zenith.
+     */
+    fun topEdgeElevationDeg(up: FloatArray, displayRotation: Int): Double {
+        if (up.size < 3 || up.any { !it.isFinite() }) return Double.NaN
+        val upAlongTop = when (displayRotation) {
+            1 -> -up[0].toDouble()
+            2 -> -up[1].toDouble()
+            3 -> up[0].toDouble()
+            else -> up[1].toDouble()
+        }
+        return Math.toDegrees(asin(upAlongTop.coerceIn(-1.0, 1.0)))
+    }
+
     /** Location error can dominate direction near the destination or its antipode. */
     fun directionDefined(lat: Double, lon: Double, accuracyM: Float): Boolean {
         if (!coordinates(lat, lon) || abs(lat) >= 89.9) return false

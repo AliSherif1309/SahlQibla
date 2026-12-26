@@ -24,14 +24,18 @@ object Astro {
         return norm360(atan2(y, x) * R2D)
     }
 
-    fun distanceKm(lat: Double, lon: Double): Double {
-        if (!Reliability.coordinates(lat, lon)) return Double.NaN
+    private val sunOverKaabaCache = java.util.concurrent.ConcurrentHashMap<Int, List<Long>>()
+
+    fun distanceBetweenKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        if (!Reliability.coordinates(lat1, lon1) || !Reliability.coordinates(lat2, lon2)) return Double.NaN
         val r = 6371.0088
-        val dp = (KAABA_LAT - lat) * D2R
-        val dl = (KAABA_LON - lon) * D2R
-        val a = sin(dp / 2).pow(2) + cos(lat * D2R) * cos(KAABA_LAT * D2R) * sin(dl / 2).pow(2)
+        val dp = (lat2 - lat1) * D2R
+        val dl = (lon2 - lon1) * D2R
+        val a = sin(dp / 2).pow(2) + cos(lat1 * D2R) * cos(lat2 * D2R) * sin(dl / 2).pow(2)
         return 2 * r * asin(min(1.0, sqrt(a)))
     }
+
+    fun distanceKm(lat: Double, lon: Double): Double = distanceBetweenKm(lat, lon, KAABA_LAT, KAABA_LON)
 
     private fun jd(ms: Long) = ms / 86400000.0 + 2440587.5
 
@@ -68,24 +72,74 @@ object Astro {
     }
 
     /**
-     * Moon azimuth/altitude in degrees (low-precision Meeus geocentric ephemeris, ~1°).
+     * Moon azimuth/altitude in degrees (Meeus Ch. 47 truncated series + topocentric parallax, ~0.1°).
      * Azimuth is degrees clockwise from true north [0, 360); altitude is degrees [-90, 90].
      */
     fun moon(ms: Long, lat: Double, lon: Double): Pair<Double, Double> {
         val j = jd(ms)
-        val d = j - 2451545.0
-        val l = norm360(218.316 + 13.176396 * d) * D2R
-        val m = norm360(134.963 + 13.064993 * d) * D2R
-        val f = norm360(93.272 + 13.229350 * d) * D2R
-        val lam = l + (6.289 * sin(m)) * D2R
-        val beta = (5.128 * sin(f)) * D2R
-        val eps = (23.4397 - 0.0000004 * d) * D2R
+        val t = (j - 2451545.0) / 36525.0
+        val d = norm360(297.8501921 + 445267.1114034 * t - 0.0018819 * t * t) * D2R
+        val m = norm360(357.5291092 + 35999.0502909 * t - 0.0001536 * t * t) * D2R
+        val mp = norm360(134.9633964 + 477198.8675055 * t + 0.0087414 * t * t) * D2R
+        val f = norm360(93.2720950 + 483202.0175233 * t - 0.0036539 * t * t) * D2R
+        val lp = norm360(218.3164477 + 481267.88123421 * t - 0.0015786 * t * t)
+
+        // Major longitude perturbations (deg)
+        val dLon = 6.288774 * sin(mp) +
+            1.274027 * sin(2 * d - mp) +
+            0.658314 * sin(2 * d) +
+            0.213618 * sin(2 * mp) -
+            0.185116 * sin(m) -
+            0.114332 * sin(2 * f) +
+            0.058793 * sin(2 * d - 2 * mp) +
+            0.057066 * sin(2 * d - m - mp) +
+            0.053322 * sin(2 * d + mp) +
+            0.045758 * sin(2 * d - m) -
+            0.040923 * sin(m - mp) -
+            0.034720 * sin(d) -
+            0.030383 * sin(m + mp) +
+            0.015327 * sin(2 * d - 2 * f)
+
+        // Major latitude perturbations (deg)
+        val dLat = 5.128122 * sin(f) +
+            0.280602 * sin(mp + f) +
+            0.277693 * sin(mp - f) +
+            0.173237 * sin(2 * d - f) +
+            0.055413 * sin(2 * d - mp + f) +
+            0.046271 * sin(2 * d - mp - f) +
+            0.032573 * sin(2 * d + f) +
+            0.017198 * sin(2 * mp + f)
+
+        // Distance (km) for horizontal parallax
+        val distKm = 385000.56 -
+            20905.355 * cos(mp) -
+            3699.111 * cos(2 * d - mp) -
+            2955.968 * cos(2 * d) -
+            569.925 * cos(2 * mp)
+
+        val lam = norm360(lp + dLon) * D2R
+        val beta = dLat * D2R
+        val eps = (23.439291 - 0.0130042 * t) * D2R
         val ra = norm360(atan2(sin(lam) * cos(eps) - tan(beta) * sin(eps), cos(lam)) * R2D)
         val dec = asin((sin(beta) * cos(eps) + cos(beta) * sin(eps) * sin(lam)).coerceIn(-1.0, 1.0))
-        val h = (gmst(j) + lon - ra) * D2R
+
+        // Topocentric parallax correction (Earth equatorial radius = 6378.14 km)
+        val sinPi = (6378.14 / distKm).coerceIn(0.01, 0.025)
         val p = lat * D2R
-        val alt = asin((sin(p) * sin(dec) + cos(p) * cos(dec) * cos(h)).coerceIn(-1.0, 1.0)) * R2D
-        val az = atan2(-cos(dec) * sin(h), sin(dec) * cos(p) - cos(dec) * cos(h) * sin(p)) * R2D
+        val h0 = (gmst(j) + lon - ra) * D2R
+        val cosDec = cos(dec)
+        val sinDec = sin(dec)
+        val u = atan(0.99664719 * tan(p))
+        val rhoSinP = 0.99664719 * sin(u)
+        val rhoCosP = cos(u)
+        val num = -rhoCosP * sinPi * sin(h0)
+        val den = cosDec - rhoCosP * sinPi * cos(h0)
+        val deltaRa = atan2(num, den)
+        val h = h0 - deltaRa
+        val decTopo = atan2((sinDec - rhoSinP * sinPi) * cos(deltaRa), den)
+
+        val alt = asin((sin(p) * sin(decTopo) + cos(p) * cos(decTopo) * cos(h)).coerceIn(-1.0, 1.0)) * R2D
+        val az = atan2(-cos(decTopo) * sin(h), sin(decTopo) * cos(p) - cos(decTopo) * cos(h) * sin(p)) * R2D
         return Pair(norm360(az), alt)
     }
 
@@ -97,8 +151,8 @@ object Astro {
      * the day the sun's declination equals Makkah's latitude, at Makkah's solar noon.
      * At that minute every vertical shadow, wherever the sun is up, points straight away from the Qibla.
      */
-    fun sunOverKaaba(year: Int): List<Long> {
-        val out = ArrayList<Long>()
+    fun sunOverKaaba(year: Int): List<Long> = sunOverKaabaCache.getOrPut(year) {
+        val out = ArrayList<Long>(2)
         val jan1 = java.time.LocalDate.of(year, 1, 1).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
         var prevT = 0L
         var prevDiff = Double.NaN
@@ -114,7 +168,7 @@ object Astro {
             if (!prevDiff.isNaN() && (prevDiff < 0) != (diff < 0)) out.add(if (abs(prevDiff) < abs(diff)) prevT else t)
             prevT = t; prevDiff = diff
         }
-        return out
+        out
     }
 
     /** Next sun-over-Kaaba moments (including one that happened in the last [graceMs]). */

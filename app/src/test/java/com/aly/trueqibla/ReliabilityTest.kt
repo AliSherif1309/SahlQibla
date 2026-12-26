@@ -239,4 +239,38 @@ class ReliabilityTest {
         assertTrue("10m accuracy at 100m should be ~5.7°, got $err100m", abs(err100m - 5.71) < 0.2)
         assertTrue("10m accuracy at 1000m should be ~0.57°, got $err1000m", abs(err1000m - 0.573) < 0.05)
     }
+
+    @Test fun alignmentHysteresisPreventsBoundaryChatter() {
+        val h = AlignmentHysteresis(lockDeg = 2.5, unlockDeg = 4.5)
+        assertFalse(h.update(3.0, trustworthy = true))
+        assertFalse(h.aligned)
+        // Entering lock zone triggers once
+        assertTrue(h.update(2.4, trustworthy = true))
+        assertTrue(h.aligned)
+        // Hovering around 3.0°–4.4° stays locked without re-triggering
+        assertFalse(h.update(3.1, trustworthy = true))
+        assertTrue(h.aligned)
+        assertFalse(h.update(4.4, trustworthy = true))
+        assertTrue(h.aligned)
+        // Crossing unlock threshold exits lock
+        assertFalse(h.update(4.6, trustworthy = true))
+        assertFalse(h.aligned)
+        // Untrustworthy reading always clears lock
+        assertTrue(h.update(1.0, trustworthy = true))
+        assertFalse(h.update(1.0, trustworthy = false))
+        assertFalse(h.aligned)
+    }
+
+    @Test fun topEdgeElevationMatchesExpectedAngles() {
+        assertEquals(0.0, Reliability.topEdgeElevationDeg(floatArrayOf(0f, 0f, 1f), 0), 1e-6)
+        assertEquals(30.0, Reliability.topEdgeElevationDeg(floatArrayOf(0f, 0.5f, 0.866f), 0), 1e-4)
+        assertEquals(90.0, Reliability.topEdgeElevationDeg(floatArrayOf(0f, 1f, 0f), 0), 1e-6)
+    }
+
+    @Test fun sunOverKaabaResultIsCachedAndConsistent() {
+        val first = Astro.sunOverKaaba(2026)
+        val second = Astro.sunOverKaaba(2026)
+        assertSame(first, second)
+        assertEquals(2, first.size)
+    }
 }

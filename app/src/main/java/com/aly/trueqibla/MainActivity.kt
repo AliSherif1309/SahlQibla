@@ -16,7 +16,6 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -24,10 +23,6 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
-import android.speech.tts.TextToSpeech
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -100,7 +95,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var stepCounterSensor: Sensor? = null   // hardware TYPE_STEP_COUNTER
     private var hasHardwareStepSensor = false
     private var lastStepCounterTotal = Float.NaN
-    private var vibrator: Vibrator? = null
+    private lateinit var guidance: GuidanceController
+
+    // render caches (eliminate per-frame allocations & repeated solar ephemeris loops)
+    private var lastStatusKey = ""
+    private var lastRadarStrokeColor = 0
+    private var lastSunCardAt = 0L
+    private var lastSunCardLat = Double.NaN
+    private var lastSunCardLon = Double.NaN
+    private var cachedSunCardEv: Long? = null
+    private var lastInfoKey = ""
+    private var lastTurnIconKey = ""
+    private var lastMatIconKey = ""
+    private var lastNearestCityLat = Double.NaN
+    private var lastNearestCityLon = Double.NaN
+    private var cachedNearestCityLabel = ""
+    private var mapOffline = false
 
     // location
     private var lat = Double.NaN
@@ -161,11 +171,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // guidance (haptics, chime, optional TTS)
     private var vibOn = true
+    private var chimeOn = true
     private var ttsOn = false
-    private var lastPulse = 0L
-    private var lastSpokenAt = 0L
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
 
     // shadow mode (magnet-free Sun/Moon) & satellite map mode
     private var shadowMode = false
@@ -192,6 +199,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var mapNorthBtn: NorthCompassButton
     private lateinit var mapRecenterBtn: ImageView
     private lateinit var mapRotateToggleBtn: TextView
+    private lateinit var mapMatGuideBtn: TextView
+    private lateinit var mapOfflineBtn: TextView
+    private lateinit var mapSavePinBtn: TextView
+    private lateinit var mapOfflineBanner: TextView
     private lateinit var mapHintTv: TextView
     private lateinit var infoTv: TextView
     private lateinit var avgTv: TextView
@@ -247,7 +258,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val ticker = object : Runnable {
         override fun run() {
             render()
-            handler.postDelayed(this, 60)
+            handler.postDelayed(this, 80)
         }
     }
 
@@ -321,17 +332,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         magSensor = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
         linSensor = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-        vibrator = if (Build.VERSION.SDK_INT >= 31)
-            getSystemService(VibratorManager::class.java)?.defaultVibrator
-        else @Suppress("DEPRECATION") getSystemService(VIBRATOR_SERVICE) as? Vibrator
 
         vibOn = prefs.getBoolean("vib", true)
+        chimeOn = prefs.getBoolean("chime", true)
         ttsOn = prefs.getBoolean("tts", false)
         method = if (prefs.getString("method", "direct") == "strict") "strict" else "direct"
         roomAverageEnabled = QiblaStore.isRoomAverageEnabled(this)
         detailed = prefs.getString("view", "simple") == "detailed"
         loadDeviceTrim()
-        if (ttsOn) initTts()
+        guidance = GuidanceController(this, ar).apply {
+            this.vibOn = this@MainActivity.vibOn
+            this.chimeOn = this@MainActivity.chimeOn
+            this.ttsOn = this@MainActivity.ttsOn
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -353,7 +366,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setOnClickListener {
                 ttsOn = !ttsOn
                 prefs.edit().putBoolean("tts", ttsOn).apply()
-                if (ttsOn) initTts() else tts?.stop()
+                guidance.ttsOn = ttsOn
                 updateVoiceButton()
                 buildSettings()
                 Toast.makeText(
@@ -366,6 +379,20 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         updateVoiceButton()
         header.addView(voiceBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+
+        matBtn = TextView(this).apply {
+            text = ""
+            contentDescription = t("Prayer-mat mode", "وضع سجادة الصلاة")
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GREEN, sizeDp = 20)
+            compoundDrawablePadding = 0
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT); setStroke(dp(1), RING); cornerRadius = dp(18).toFloat()
+            }
+            isClickable = true
+            setOnClickListener { setMatMode(true) }
+        }
+        header.addView(matBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
 
         header.addView(TextView(this).apply {
             text = t("Settings", "الإعدادات")
@@ -458,10 +485,25 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         // Building-level Satellite / Hybrid Qibla Map (zero-magnet fallback, auto-rotation OFF by default)
         val mapHeightPx = max(dp(420), (resources.displayMetrics.heightPixels * 0.62f).toInt())
         qiblaMapView = QiblaMapView(this).apply {
-            onPinMovedHaptic = { if (vibOn) pulse(25) }
+            onPinMovedHaptic = { if (vibOn) guidance.pulse(25) }
             onMapStateChanged = { bearingDeg, qBearing, customPin, rotWithPhone ->
                 mapNorthBtn.mapBearingDeg = bearingDeg
                 updateMapBadges(qBearing, customPin, rotWithPhone)
+            }
+            onOfflineChanged = { offline ->
+                mapOffline = offline
+                mapOfflineBanner.visibility = if (offline) View.VISIBLE else View.GONE
+            }
+            onCachePrefetchResult = { saved, total ->
+                Toast.makeText(
+                    this@MainActivity,
+                    if (total > 0 && saved > 0) {
+                        t("Saved $saved/$total roof tiles for offline use", "تم حفظ $saved من $total بلاطات للاستخدام بدون إنترنت")
+                    } else {
+                        t("Could not download roof tiles (check connection)", "تعذّر تنزيل البلاطات (تحقق من الاتصال)")
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
         mapContainer = FrameLayout(this).apply {
@@ -550,7 +592,74 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
         }
         updateMapRotateToggle(false)
+
+        mapMatGuideBtn = TextView(this).apply {
+            textSize = 11.5f; setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isClickable = true
+            setOnClickListener {
+                val on = qiblaMapView.toggleMatGuide()
+                updateMapMatGuideButton(on)
+            }
+        }
+        updateMapMatGuideButton(false)
+        mapControlsCol.addView(mapMatGuideBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        mapOfflineBtn = TextView(this).apply {
+            text = t("Save roof", "حفظ السطح")
+            textSize = 11.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.parseColor("#D8E2DD"))
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E6091E18"))
+                setStroke(dp(1), Color.parseColor("#669AA7A1"))
+                cornerRadius = dp(16).toFloat()
+            }
+            setTextIcon(this, startRes = R.drawable.ic_download, tint = SAHL_GOLD, sizeDp = 14)
+            isClickable = true
+            setOnClickListener {
+                Toast.makeText(this@MainActivity, t("Caching roof tiles offline…", "جارٍ حفظ السطح بدون إنترنت…"), Toast.LENGTH_SHORT).show()
+                qiblaMapView.prefetchRoofTiles()
+            }
+        }
+        mapControlsCol.addView(mapOfflineBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        mapSavePinBtn = TextView(this).apply {
+            text = t("Save pin", "حفظ الدبوس")
+            textSize = 11.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(SAHL_GOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E62E2612"))
+                setStroke(dp(1), SAHL_GOLD)
+                cornerRadius = dp(16).toFloat()
+            }
+            setTextIcon(this, startRes = R.drawable.ic_star, tint = SAHL_GOLD, sizeDp = 14)
+            isClickable = true
+            setOnClickListener {
+                val pin = qiblaMapView.currentPinLatLon() ?: return@setOnClickListener
+                val name = locLabel.ifBlank { "${f5(pin.first)}, ${f5(pin.second)}" } + t(" (Pin)", " (دبوس)")
+                Cities.addSaved(this@MainActivity, SavedPlace(name, pin.first, pin.second))
+                Toast.makeText(this@MainActivity, t("Saved custom roof pin", "تم حفظ دبوس السطح المخصص"), Toast.LENGTH_SHORT).show()
+            }
+        }
+        mapControlsCol.addView(mapSavePinBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
         mapControlsCol.addView(mapRotateToggleBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+
+        mapOfflineBanner = TextView(this).apply {
+            text = t("Offline — showing cached tiles", "غير متصل — عرض البلاطات المحفوظة")
+            textSize = 11.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(SAHL_GOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E62E2612"))
+                setStroke(dp(1), SAHL_GOLD)
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        mapContainer.addView(mapOfflineBanner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(48)
+        })
 
         mapContainer.addView(mapControlsCol, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = Gravity.BOTTOM or Gravity.END
@@ -578,7 +687,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             markerColor = INK
             arrowColor = GREEN
             ringColor = RING
-            maxSizePx = (resources.displayMetrics.heightPixels * 0.34f).toInt().coerceIn(dp(200), dp(290))
+            cardinalColor = MUTED
+            northColor = RED
+            arabicLabels = ar
+            showBubbleLevel = true
+            maxSizePx = (resources.displayMetrics.heightPixels * 0.41f).toInt().coerceIn(dp(230), dp(340))
         }
         root.addView(qView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -684,17 +797,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         root.addView(calibCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         updateCalibHeader()
 
-        matBtn = TextView(this).apply {
-            text = t("Prayer-mat mode", "وضع سجادة الصلاة")
-            textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
-            setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(1), GREEN); cornerRadius = dp(12).toFloat() }
-            isClickable = true
-            setOnClickListener { setMatMode(true) }
-            setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GREEN, sizeDp = 20)
-        }
-        root.addView(matBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
-
         // Magnetic Cleanliness Meter is mounted above in radarCard
 
         // Room-averaging progress indicator (separate from live magnetic-field quality)
@@ -727,10 +829,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             clipToPadding = false
         }
 
-        // prayer-mat mode: dark full screen, dim live arrow, no vibration; tap anywhere to exit
+        // prayer-mat mode: dark full screen, dim straightedge arrow, single gentle tick on lock; tap anywhere to exit
         matDial = QiblaView(this).apply {
             faceColor = Color.BLACK; tickColor = Color.parseColor("#1E2A26"); markerColor = Color.parseColor("#3A4743")
             arrowColor = Color.parseColor("#2E8F66"); ringColor = Color.parseColor("#1A2420")
+            cardinalColor = Color.parseColor("#3A4743"); northColor = Color.parseColor("#7A3633")
+            arabicLabels = ar
+            straightedgeMode = true
         }
         matTv = TextView(this).apply {
             textSize = 15f; setTextColor(Color.parseColor("#55625C")); gravity = Gravity.CENTER
@@ -897,14 +1002,32 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         setTextIcon(mapRotateToggleBtn, startRes = R.drawable.ic_compass, tint = if (on) SAHL_EMERALD else Color.parseColor("#9AA7A1"), sizeDp = 15)
     }
 
+    private fun updateMapMatGuideButton(on: Boolean) {
+        mapMatGuideBtn.text = t("Mat guide", "دليل السجادة")
+        mapMatGuideBtn.setTextColor(if (on) SAHL_EMERALD else Color.parseColor("#D8E2DD"))
+        mapMatGuideBtn.background = GradientDrawable().apply {
+            setColor(if (on) Color.parseColor("#E612352A") else Color.parseColor("#E6091E18"))
+            setStroke(dp(1), if (on) SAHL_EMERALD else Color.parseColor("#669AA7A1"))
+            cornerRadius = dp(16).toFloat()
+        }
+        setTextIcon(mapMatGuideBtn, startRes = R.drawable.ic_mosque, tint = if (on) SAHL_EMERALD else Color.parseColor("#9AA7A1"), sizeDp = 14)
+    }
+
     private fun updateMapBadges(qBearing: Double, customPin: Boolean, rotWithPhone: Boolean) {
         val badge = QiblaMapMath.formatBearingBadge(qBearing, ar)
         val km = if (!lat.isNaN()) String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt()) else "—"
         mapBearingBadge.text = "$badge · $km ${t("km", "كم")}"
-        mapHintTv.text = if (customPin) {
-            t("Custom pin · Tap GPS to reset", "دبوس مخصص · اضغط GPS لإعادة الضبط")
-        } else {
-            t("Two fingers to rotate · Long-press roof to move pin", "إصبعان للتدوير · اضغط مطولًا على السطح لنقل الدبوس")
+        mapSavePinBtn.visibility = if (customPin) View.VISIBLE else View.GONE
+        val wallDeg = qiblaMapView.wallAngleDeg()
+        mapHintTv.text = when {
+            qiblaMapView.showMatGuide && wallDeg.isFinite() -> {
+                val deg = abs(wallDeg).roundToInt()
+                if (deg <= 2) t("Wall aligned with Qibla (0°)", "الجدار موازٍ للقبلة (0°)")
+                else if (wallDeg > 0) t("Angle mat $deg° right of vertical line", "وجّه السجادة $deg° يمين الخط العمودي")
+                else t("Angle mat $deg° left of vertical line", "وجّه السجادة $deg° يسار الخط العمودي")
+            }
+            customPin -> t("Custom pin · Tap GPS to reset", "دبوس مخصص · اضغط GPS لإعادة الضبط")
+            else -> t("Two fingers to rotate · Long-press roof to move pin", "إصبعان للتدوير · اضغط مطولًا على السطح لنقل الدبوس")
         }
         updateMapRotateToggle(rotWithPhone)
     }
@@ -1092,7 +1215,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             skyAnchorAt = now
             skyBodyIsMoon = shadowUseMoon
             smX = Double.NaN
-            if (vibOn) pulse(60)
+            if (vibOn) guidance.pulse(60)
             buildSettings()
             setShadowMode(false)
         }
@@ -1635,17 +1758,25 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         settingsView.addView(sectionTitle(t("VIBRATION GUIDANCE", "التوجيه بالاهتزاز")))
         addToggle(t("Vibration", "الاهتزاز"),
-            t("Ticks get faster as you turn toward the Qibla, then a double buzz at ±3°.",
-              "نبضات تتسارع كلما اقتربت من القبلة، ثم اهتزازة مزدوجة عند ±3°."), vibOn) { on ->
-            vibOn = on; prefs.edit().putBoolean("vib", vibOn).apply(); if (vibOn) pulse(40); buildSettings()
+            t("Ticks get faster as you turn toward the Qibla, then a double buzz when locked.",
+              "نبضات تتسارع كلما اقتربت من القبلة، ثم اهتزازة مزدوجة عند القفل."), vibOn) { on ->
+            vibOn = on; guidance.vibOn = on; prefs.edit().putBoolean("vib", vibOn).apply()
+            if (vibOn) guidance.pulse(40); buildSettings()
+        }
+
+        settingsView.addView(sectionTitle(t("ALIGNMENT CHIME", "نغمة المحاذاة")))
+        addToggle(t("Chime on lock", "نغمة عند القفل"),
+            t("Plays a gentle chime when you lock onto the Qibla (independent of voice guidance).",
+              "يُصدر نغمة هادئة عند محاذاة القبلة (بشكل مستقل عن التوجيه الصوتي)."), chimeOn) { on ->
+            chimeOn = on; guidance.chimeOn = on; prefs.edit().putBoolean("chime", chimeOn).apply()
+            if (chimeOn) guidance.playChime(); buildSettings()
         }
 
         settingsView.addView(sectionTitle(t("VOICE GUIDANCE", "التوجيه الصوتي")))
         addToggle(t("Voice", "الصوت"),
             t("Speaks turning cues and announces when aligned with the Qibla.",
               "ينطق اتجاه الاستدارة ويعلن عند محاذاة القبلة."), ttsOn) { on ->
-            ttsOn = on; prefs.edit().putBoolean("tts", ttsOn).apply()
-            if (ttsOn) initTts() else tts?.stop()
+            ttsOn = on; guidance.ttsOn = on; prefs.edit().putBoolean("tts", ttsOn).apply()
             updateVoiceButton(); buildSettings()
         }
 
@@ -1718,6 +1849,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         rawMagHeading = null; rawMagAt = 0L
         lastStepCounterTotal = Float.NaN
         kaabaTestMode = false
+        if (::guidance.isInitialized) guidance.resetAlignment()
         lockEngine.resetLockState()
         cleanlinessRadar.reset()
         greenGyroHold.reset()
@@ -1730,40 +1862,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val wasSky = src == Src.SKY
         offset = null; src = Src.NONE; anchorAt = 0L; skyAnchorAt = 0L
         fairSince = 0L; smX = Double.NaN
+        if (::guidance.isInitialized) guidance.resetAlignment()
         lockEngine.resetLockState()
         greenGyroHold.reset()
         if (wasSky) tuner.setSunCalibrationActive(false)
-    }
-
-    private fun pulse(ms: Long) {
-        try { vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)) } catch (_: Exception) {}
-    }
-
-    private fun playLockChime() {
-        try {
-            val mp = MediaPlayer.create(this, R.raw.sahl_chime) ?: return
-            mp.setVolume(0.35f, 0.35f)
-            mp.setOnCompletionListener { it.release() }
-            mp.setOnErrorListener { player, _, _ -> player.release(); true }
-            mp.start()
-        } catch (_: Exception) {}
-    }
-
-    private fun initTts() {
-        if (tts != null) return
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = if (ar) Locale.forLanguageTag("ar") else Locale.US
-                ttsReady = true
-            }
-        }
-    }
-
-    private fun speak(msg: String) {
-        if (!ttsOn || !ttsReady || matMode || settingsView.visibility == View.VISIBLE) return
-        try {
-            tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "qibla_cue")
-        } catch (_: Exception) {}
     }
 
     private fun register(type: Int): Sensor? = sm.getDefaultSensor(type)?.takeIf {
@@ -1841,15 +1943,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         locationCancelSignal = null
         try { lm.removeUpdates(this) } catch (_: Exception) {}
         handler.removeCallbacksAndMessages(null)
-        vibrator?.cancel()
-        tts?.stop()
+        guidance.stopActive()
     }
 
     override fun onDestroy() {
         qiblaMapView.shutdown()
         ioExecutor.shutdownNow()
-        tts?.shutdown()
-        tts = null
+        guidance.release()
         updates.close()
         tools.close()
         if (Build.VERSION.SDK_INT >= 33 && backRegistered) {
@@ -1973,12 +2073,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             Build.VERSION.SDK_INT >= 31 && l.provider == LocationManager.FUSED_PROVIDER -> "GPS"
             else -> t("Network", "الشبكة")
         }
+        val cityPrefix = if (lastNearestCityLat.isFinite() && abs(lastNearestCityLat - l.latitude) < 0.05 && abs(lastNearestCityLon - l.longitude) < 0.05) {
+            cachedNearestCityLabel
+        } else {
+            val found = Cities.nearestCity(this, l.latitude, l.longitude, 50.0)
+            lastNearestCityLat = l.latitude
+            lastNearestCityLon = l.longitude
+            cachedNearestCityLabel = if (found != null) (if (ar) found.ar else found.en) else ""
+            cachedNearestCityLabel
+        }
+        val locText = if (cityPrefix.isNotEmpty()) "$cityPrefix (±${l.accuracy.toInt()} ${t("m", "م")})"
+        else "$source ±${l.accuracy.toInt()} ${t("m", "م")}"
         if (lat.isFinite() && (abs(lat - l.latitude) > 0.01 || abs(lon - l.longitude) > 0.01)) resetFix()
         restoredGpsSnapshot = false
         locAt = at
         lastLocProvider = l.provider ?: ""
         setLocation(l.latitude, l.longitude, if (l.hasAltitude()) l.altitude else 0.0,
-            l.accuracy, "$source ±${l.accuracy.toInt()} ${t("m", "م")}", QiblaStore.SOURCE_GPS)
+            l.accuracy, locText, QiblaStore.SOURCE_GPS)
         if (nearKaaba && !gpsFastMode && resumed) startLocation()
     }
 
@@ -2371,49 +2482,28 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     // ---------------------------------------------------------------- render
 
     private fun setStatus(text: String, fg: Int, bg: Int, icon: Int = 0) {
-        statusTv.text = text
-        statusTv.setTextColor(fg)
         val res = if (icon != 0) icon else when (fg) {
             RED, ORANGE -> R.drawable.ic_warning
             GREEN -> R.drawable.ic_check
             else -> 0
         }
+        val key = "$fg|$bg|$res|$text"
+        if (key == lastStatusKey) return
+        lastStatusKey = key
+        statusTv.text = text
+        statusTv.setTextColor(fg)
         setTextIcon(statusTv, startRes = if (res != 0) res else null, tint = fg, sizeDp = 18)
         statusTv.background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(12).toFloat() }
     }
 
-    /** Progressive vibration + chime + optional TTS voice guidance. */
-    private fun guide(diff: Double, trustworthy: Boolean, now: Long) {
-        if (!trustworthy || matMode) return
-        val a = abs(diff)
-        if (a <= 3.0) {
-            if (!aligned) {
-                if (vibOn) {
-                    pulse(80)
-                    handler.postDelayed({ pulse(80) }, 160)
-                }
-                if (ttsOn) {
-                    playLockChime()
-                    speak(t("Facing the Qibla", "أنت متجه إلى القبلة"))
-                    lastSpokenAt = now
-                }
-            }
-        } else if (a < 45.0) {
-            if (vibOn) {
-                val interval = (110 + (a / 45.0) * 1100).toLong()
-                if (now - lastPulse > interval) {
-                    pulse(15)
-                    lastPulse = now
-                }
-            }
-            if (ttsOn && now - lastSpokenAt > 2500L) {
-                val deg = a.toInt()
-                val dir = if (diff > 0) t("Turn $deg degrees right", "استدر $deg درجة يمينًا")
-                else t("Turn $deg degrees left", "استدر $deg درجة يسارًا")
-                speak(dir)
-                lastSpokenAt = now
-            }
-        }
+    /** Progressive vibration + chime + optional TTS voice guidance with boundary hysteresis. */
+    private fun guide(diff: Double, trustworthy: Boolean, now: Long): Boolean {
+        return guidance.guide(
+            diffDeg = diff,
+            trustworthy = trustworthy,
+            suppressed = matMode || settingsView.visibility == View.VISIBLE,
+            nowMs = now
+        )
     }
 
     private fun renderAverageBar() {
@@ -2454,7 +2544,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun renderSunCard(now: Long) {
-        val ev = Astro.nextSunOverKaaba(now, 15 * 60_000L).firstOrNull()
+        val elapsed = SystemClock.elapsedRealtime()
+        val locChanged = lastSunCardLat != lat || lastSunCardLon != lon
+        if (locChanged || lastSunCardAt == 0L || elapsed - lastSunCardAt >= 30_000L) {
+            cachedSunCardEv = Astro.nextSunOverKaaba(now, 15 * 60_000L).firstOrNull()
+            lastSunCardAt = elapsed
+            lastSunCardLat = lat
+            lastSunCardLon = lon
+        }
+        val ev = cachedSunCardEv
         val show = ev != null && ev - now < 36 * 3600_000L && (lat.isNaN() || Astro.sun(ev, lat, lon).second > 5)
         sunCard.visibility = if (show && !matMode) View.VISIBLE else View.GONE
         if (!show || ev == null) return
@@ -2485,7 +2583,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         qView.sunRel = null
         qView.moonRel = null
         qView.qiblaRel = rel.toFloat()
+        qView.headingDeg = null
+        qView.isLocked = false
+        qView.uncertaintyDeg = 0f
+        qView.arrowColor = if (bodyAlt > 0) GREEN else MUTED
         qView.ringColor = if (bodyAlt > 0) GOLD else ORANGE
+        qView.targetAltDeg = bodyAlt.toFloat()
+        qView.phonePitchDeg = if (haveUp) Reliability.topEdgeElevationDeg(up, displayRotation()).toFloat() else Float.NaN
         qView.invalidate()
 
         val deg = abs(rel).toInt()
@@ -2542,9 +2646,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             turnTv.visibility = View.VISIBLE
             statusTv.visibility = View.VISIBLE
             radarCard.visibility = View.GONE
-            matBtn.visibility = View.VISIBLE
             qView.shadowMode = false
-            qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.invalidate()
+            qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.headingDeg = null; qView.isLocked = false; qView.ringColor = RING; qView.invalidate()
             setTextIcon(turnTv, tint = INK)
             turnTv.text = t("Finding your location…", "جارٍ تحديد موقعك…")
             setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
@@ -2564,7 +2667,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             calibCard.visibility = View.GONE
             skyTuneBtn.visibility = View.GONE
             kaabaTestBtn.visibility = View.GONE
-            matBtn.visibility = View.GONE
             avgTv.visibility = View.GONE
             avgMeter.visibility = View.GONE
             infoTv.visibility = View.GONE
@@ -2580,7 +2682,6 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         qView.visibility = View.VISIBLE
         turnTv.visibility = View.VISIBLE
         statusTv.visibility = View.VISIBLE
-        matBtn.visibility = View.VISIBLE
 
         infoTv.visibility = if (detailed) View.VISIBLE else View.GONE
         globe.visibility = if (detailed && q.isFinite()) View.VISIBLE else View.GONE
@@ -2591,37 +2692,43 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             globe.invalidate()
         }
 
-        val dec = (g?.declination ?: 0f).toDouble()
-        val km = String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt())
-        val decTxt = (if (dec >= 0) "+" else "") + f1(dec) + "°"
-        val qTxt = if (q.isFinite()) f1(q) + "°" else "—"
-        val trimLineEn = if (deviceTrimDeg != 0.0) {
-            val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
-            "\nDevice trim: $s (${trimSourceLabel(deviceTrimSource)})"
-        } else ""
-        val trimLineAr = if (deviceTrimDeg != 0.0) {
-            val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
-            "\nتصحيح الجهاز: $s (${trimSourceLabel(deviceTrimSource)})"
-        } else ""
-        val mhNow = magHeading
-        val rmNow = rawMagHeading
-        val fusedVsRaw = if (mhNow != null && rmNow != null &&
-            Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS) &&
-            Reliability.fresh(now, rawMagAt, Reliability.SENSOR_MAX_AGE_MS)) {
-            abs(Astro.norm180(mhNow - rmNow))
-        } else Double.NaN
-        val rawLineEn = if (fusedVsRaw.isFinite()) "\nFused vs raw mag diff: ${f1(fusedVsRaw)}°" else ""
-        val rawLineAr = if (fusedVsRaw.isFinite()) "\nفرق المدمج عن المغناطيسي الخام: ${f1(fusedVsRaw)}°" else ""
-        infoTv.text = t(
-            "Qibla: $qTxt from true north · $km km to the Kaaba\n" +
-            "Location: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
-            "True-north correction (Android model): $decTxt — model age depends on OS" + trimLineEn + rawLineEn + "\n" +
-            "The small sun and moon on the ring show their real sky positions — a quick check.",
-            "القبلة: $qTxt من الشمال الحقيقي · $km كم إلى الكعبة\n" +
-            "الموقع: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
-            "تصحيح الشمال الحقيقي: $decTxt — عمر النموذج يعتمد على النظام" + trimLineAr + rawLineAr + "\n" +
-            "الشمس والقمر الصغيران على الحلقة يُظهران مواقعهما الحقيقية في السماء — للتحقق السريع."
-        )
+        if (detailed) {
+            val dec = (g?.declination ?: 0f).toDouble()
+            val km = String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt())
+            val decTxt = (if (dec >= 0) "+" else "") + f1(dec) + "°"
+            val qTxt = if (q.isFinite()) f1(q) + "°" else "—"
+            val trimLineEn = if (deviceTrimDeg != 0.0) {
+                val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+                "\nDevice trim: $s (${trimSourceLabel(deviceTrimSource)})"
+            } else ""
+            val trimLineAr = if (deviceTrimDeg != 0.0) {
+                val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
+                "\nتصحيح الجهاز: $s (${trimSourceLabel(deviceTrimSource)})"
+            } else ""
+            val mhNow = magHeading
+            val rmNow = rawMagHeading
+            val fusedVsRaw = if (mhNow != null && rmNow != null &&
+                Reliability.fresh(now, magAt, Reliability.SENSOR_MAX_AGE_MS) &&
+                Reliability.fresh(now, rawMagAt, Reliability.SENSOR_MAX_AGE_MS)) {
+                abs(Astro.norm180(mhNow - rmNow))
+            } else Double.NaN
+            val rawLineEn = if (fusedVsRaw.isFinite()) "\nFused vs raw mag diff: ${f1(fusedVsRaw)}°" else ""
+            val rawLineAr = if (fusedVsRaw.isFinite()) "\nفرق المدمج عن المغناطيسي الخام: ${f1(fusedVsRaw)}°" else ""
+            val infoKey = "$qTxt|$km|$locLabel|$decTxt|$trimLineEn|$rawLineEn"
+            if (infoKey != lastInfoKey) {
+                lastInfoKey = infoKey
+                infoTv.text = t(
+                    "Qibla: $qTxt from true north · $km km to the Kaaba\n" +
+                    "Location: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
+                    "True-north correction (Android model): $decTxt — model age depends on OS" + trimLineEn + rawLineEn + "\n" +
+                    "The small sun and moon on the ring show their real sky positions — a quick check.",
+                    "القبلة: $qTxt من الشمال الحقيقي · $km كم إلى الكعبة\n" +
+                    "الموقع: $locLabel (${f5(lat)}, ${f5(lon)})\n" +
+                    "تصحيح الشمال الحقيقي: $decTxt — عمر النموذج يعتمد على النظام" + trimLineAr + rawLineAr + "\n" +
+                    "الشمس والقمر الصغيران على الحلقة يُظهران مواقعهما الحقيقية في السماء — للتحقق السريع."
+                )
+            }
+        }
 
         if (shadowMode && q.isFinite()) {
             kaabaTestBtn.visibility = View.GONE
@@ -2677,10 +2784,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     MagneticCleanlinessRadar.Coaching.MOVE_AWAY ->
                         t("Magnetic disturbance detected — move away from metal", "يوجد تشويش مغناطيسي — ابتعد عن المعادن أو المغناطيس")
                 }
-                radarCard.background = GradientDrawable().apply {
-                    setColor(CARD_BG)
-                    setStroke(dp(1), if (radarSnap.level == MagneticCleanlinessRadar.Level.CLEAN) SAHL_EMERALD else radarColor)
-                    cornerRadius = dp(14).toFloat()
+                val strokeClr = if (radarSnap.level == MagneticCleanlinessRadar.Level.CLEAN) SAHL_EMERALD else radarColor
+                if (strokeClr != lastRadarStrokeColor) {
+                    lastRadarStrokeColor = strokeClr
+                    radarCard.background = GradientDrawable().apply {
+                        setColor(CARD_BG)
+                        setStroke(dp(1), strokeClr)
+                        cornerRadius = dp(14).toFloat()
+                    }
                 }
             } else {
                 meter.fraction = 0f; meter.barColor = MUTED
@@ -2708,14 +2819,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val raw = currentHeading()
         if (raw != null) noFixSince = 0L else if (noFixSince == 0L) noFixSince = now
         if (raw == null) {
-            qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.ringColor = RING; qView.invalidate()
-            matDial.qiblaRel = null; matDial.invalidate()
+            qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.headingDeg = null; qView.isLocked = false; qView.uncertaintyDeg = 0f; qView.ringColor = RING
+            qView.tiltX = if (haveUp) (-up[0] * 1.4f).coerceIn(-1f, 1f) else 0f
+            qView.tiltY = if (haveUp) (up[1] * 1.4f).coerceIn(-1f, 1f) else 0f
+            qView.invalidate()
+            matDial.qiblaRel = null; matDial.headingDeg = null; matDial.isLocked = false; matDial.invalidate()
             setTextIcon(matTv, tint = Color.parseColor("#55625C"))
+            lastMatIconKey = "wait"
             matTv.text = t("Finding the direction…", "جارٍ تحديد الاتجاه…")
             smX = Double.NaN
             turnTv.setTextColor(INK)
-            setTextIcon(turnTv, tint = INK)
+            if (lastTurnIconKey != "none") {
+                lastTurnIconKey = "none"
+                setTextIcon(turnTv, tint = INK)
+            }
             aligned = false
+            guidance.resetAlignment()
             when {
                 !hasValidLocation(now) -> {
                     turnTv.text = t("Location needs updating", "يجب تحديث الموقع")
@@ -2793,13 +2912,29 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val greenHoldActive = !isSky && src == Src.GOOD && highCal && greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING
             val holding = !isSky && !greenHoldActive && !strictGreenLive
             val trustworthy = !kaabaTestMode && (isSky || greenHoldActive || strictGreenLive)
-            val ok = abs(diff) <= 3.0 && trustworthy
+            val ok = guide(diff, trustworthy, now)
+            aligned = ok
             qView.qiblaRel = diff.toFloat()
+            qView.headingDeg = h.toFloat()
+            qView.arrowColor = when {
+                !trustworthy -> ORANGE
+                else -> GREEN
+            }
+            qView.isLocked = ok
+            qView.tiltX = if (haveUp) (-up[0] * 1.4f).coerceIn(-1f, 1f) else 0f
+            qView.tiltY = if (haveUp) (up[1] * 1.4f).coerceIn(-1f, 1f) else 0f
             matDial.qiblaRel = diff.toFloat()
+            matDial.headingDeg = h.toFloat()
+            matDial.isLocked = ok
+            matDial.arrowColor = if (trustworthy) Color.parseColor("#2E8F66") else Color.parseColor("#9A752A")
             matDial.ringColor = Color.parseColor(if (ok) "#1F5C43" else "#1A2420")
             matDial.invalidate()
             val matInk = Color.parseColor("#55625C")
-            setTextIcon(matTv, startRes = if (ok) R.drawable.ic_check else null, tint = matInk, sizeDp = 18)
+            val matKey = if (ok) "ok" else "turn"
+            if (matKey != lastMatIconKey) {
+                lastMatIconKey = matKey
+                setTextIcon(matTv, startRes = if (ok) R.drawable.ic_check else null, tint = matInk, sizeDp = 18)
+            }
             matTv.text = if (ok) t("Facing the Qibla", "متجه إلى القبلة")
                          else t("Turn ${abs(diff).toInt()}° ${if (diff > 0) "right" else "left"}", "استدر ${abs(diff).toInt()}° ${if (diff > 0) "يمينًا" else "يسارًا"}")
             val (sunAz, sunAlt) = Astro.sun(nowMs, lat, lon)
@@ -2808,30 +2943,47 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             qView.moonRel = if (moonAlt > 0 && moonAlt < 85) Astro.norm180(moonAz - h).toFloat() else null
 
             qView.ringColor = when { !trustworthy -> ORANGE; ok -> GREEN; else -> RING }
-            qView.invalidate()
             val turnColor = if (ok) GREEN else INK
             turnTv.setTextColor(turnColor)
             val deg = abs(diff).toInt()
+            val nearUncert = if (locSource == QiblaStore.SOURCE_GPS && locAcc > 0f && Reliability.isNearKaaba(lat, lon))
+                Reliability.bearingUncertaintyDeg(lat, lon, locAcc).toFloat() else 0f
+            qView.uncertaintyDeg = when {
+                nearUncert >= 2f -> nearUncert
+                !trustworthy -> 8f
+                else -> 0f
+            }
+            qView.invalidate()
             when {
                 ok -> {
                     turnTv.text = t("You are facing the Qibla", "أنت متجه إلى القبلة")
-                    setTextIcon(turnTv, startRes = R.drawable.ic_check, tint = GREEN, sizeDp = 24)
+                    if (lastTurnIconKey != "ok") {
+                        lastTurnIconKey = "ok"
+                        setTextIcon(turnTv, startRes = R.drawable.ic_check, tint = GREEN, sizeDp = 24)
+                    }
                 }
                 abs(diff) <= 3.0 -> {
                     turnTv.text = t("Near the estimated Qibla — verify", "قريب من اتجاه القبلة التقديري — تحقق")
-                    setTextIcon(turnTv, tint = turnColor)
+                    if (lastTurnIconKey != "near") {
+                        lastTurnIconKey = "near"
+                        setTextIcon(turnTv, tint = turnColor)
+                    }
                 }
                 diff > 0 -> {
                     turnTv.text = t("Turn $deg° right", "استدر $deg° يمينًا")
-                    setTextIcon(turnTv, endRes = R.drawable.ic_turn_right, tint = turnColor, sizeDp = 24)
+                    if (lastTurnIconKey != "right") {
+                        lastTurnIconKey = "right"
+                        setTextIcon(turnTv, endRes = R.drawable.ic_turn_right, tint = turnColor, sizeDp = 24)
+                    }
                 }
                 else -> {
                     turnTv.text = t("Turn $deg° left", "استدر $deg° يسارًا")
-                    setTextIcon(turnTv, endRes = R.drawable.ic_turn_left, tint = turnColor, sizeDp = 24)
+                    if (lastTurnIconKey != "left") {
+                        lastTurnIconKey = "left"
+                        setTextIcon(turnTv, endRes = R.drawable.ic_turn_left, tint = turnColor, sizeDp = 24)
+                    }
                 }
             }
-            guide(diff, trustworthy, now)
-            aligned = ok
 
             val approx = src == Src.FAIR && gameSensor != null
             val spots = spotsSeen()
