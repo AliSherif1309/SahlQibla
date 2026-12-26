@@ -14,14 +14,17 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.animation.DecelerateInterpolator
+import android.widget.OverScroller
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Collections
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
 /**
@@ -47,6 +50,8 @@ class QiblaMapView(context: Context) : View(context) {
         private const val MAX_TILE_ZOOM_SAT = 19
         private const val MAX_TILE_ZOOM_OSM = 19
         private const val LONG_PRESS_MS = 460L
+        private const val DOUBLE_TAP_MS = 280L
+        private const val MAX_DISK_CACHE_BYTES = 40L * 1024L * 1024L
         private const val USER_AGENT = "SahlQibla/${BuildConfig.VERSION_NAME} (Android)"
 
         private const val SAT_TEMPLATE =
@@ -68,6 +73,9 @@ class QiblaMapView(context: Context) : View(context) {
     var rotateWithPhone: Boolean = false
         private set
 
+    var showMatGuide: Boolean = false
+        private set
+
     var mapBearingDeg: Float = 0f
         private set
 
@@ -85,12 +93,25 @@ class QiblaMapView(context: Context) : View(context) {
 
     var onMapStateChanged: ((bearingDeg: Float, qiblaBearingDeg: Double, customPin: Boolean, rotateWithPhone: Boolean) -> Unit)? = null
     var onPinMovedHaptic: (() -> Unit)? = null
+    var onOfflineChanged: ((offline: Boolean) -> Unit)? = null
+    var onCachePrefetchResult: ((savedCount: Int, totalCount: Int) -> Unit)? = null
 
     private val dens = resources.displayMetrics.density
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tileDiskDir = File(context.cacheDir, "qibla_map_tiles").apply { mkdirs() }
     private val tileExecutor = Executors.newFixedThreadPool(4)
     private val inFlight = Collections.synchronizedSet(HashSet<String>())
+    private val consecutiveTileFailures = AtomicInteger(0)
+    @Volatile private var offlineReported = false
+    @Volatile private var lastPruneAt = 0L
+    private val scroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
+    private var lastFlingX = 0
+    private var lastFlingY = 0
+    private var lastTapUpAt = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
+    private var zoomAnimator: ValueAnimator? = null
     private val memCache = object : LruCache<String, Bitmap>(16 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
@@ -130,6 +151,26 @@ class QiblaMapView(context: Context) : View(context) {
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFE9EEEB.toInt()
+        textSize = 10f * dens
+        setShadowLayer(2f * dens, 0f, 1f * dens, 0xCC000000.toInt())
+    }
+    private val scalePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFE9EEEB.toInt()
+        strokeWidth = 2f * dens
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.SQUARE
+    }
+    private val matFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x331FD199
+        style = Paint.Style.FILL
+    }
+    private val matStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC1FD199.toInt()
+        strokeWidth = 1.6f * dens
+        style = Paint.Style.STROKE
+    }
     private val arrowPath = Path()
     private val srcRect = Rect()
     private val dstRect = RectF()
@@ -194,6 +235,77 @@ class QiblaMapView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun toggleMatGuide(): Boolean {
+        showMatGuide = !showMatGuide
+        notifyState()
+        invalidate()
+        return showMatGuide
+    }
+
+    /** Relative angle in degrees from the screen's horizontal wall reference to the Qibla direction. */
+    fun wallAngleDeg(): Double {
+        val q = currentQiblaBearing()
+        if (!q.isFinite()) return Double.NaN
+        return Astro.norm180(q - mapBearingDeg)
+    }
+
+    fun currentPinLatLon(): Pair<Double, Double>? =
+        if (Reliability.coordinates(pinLat, pinLon)) Pair(pinLat, pinLon) else null
+
+    /** Downloads and caches the 3×3 neighborhood of building tiles around the current pin for offline use. */
+    fun prefetchRoofTiles() {
+        if (!Reliability.coordinates(pinLat, pinLon)) {
+            onCachePrefetchResult?.invoke(0, 0)
+            return
+        }
+        val targetLat = pinLat
+        val targetLon = pinLon
+        val targetZ = 19
+        val prefix = if (layer == Layer.SATELLITE) "sat" else "osm"
+        val (wx, wy) = QiblaMapMath.latLonToWorldPx(targetLat, targetLon, targetZ.toDouble())
+        val cx = floor(wx / QiblaMapMath.TILE_SIZE_PX).toInt()
+        val cy = floor(wy / QiblaMapMath.TILE_SIZE_PX).toInt()
+        val numTiles = 1 shl targetZ
+        val coords = ArrayList<Pair<Int, Int>>(9)
+        for (dx in -1..1) {
+            for (dy in -1..1) {
+                val tx = (((cx + dx) % numTiles) + numTiles) % numTiles
+                val ty = cy + dy
+                if (ty in 0 until numTiles) coords.add(tx to ty)
+            }
+        }
+        try {
+            tileExecutor.execute {
+                var saved = 0
+                for ((tx, ty) in coords) {
+                    val key = tileKey(prefix, targetZ, tx, ty)
+                    val file = File(tileDiskDir, "$key.tile")
+                    if (file.isFile && file.length() > 64L) {
+                        saved++
+                        continue
+                    }
+                    val bytes = downloadTile(tileUrl(prefix, targetZ, tx, ty))
+                    if (bytes != null && bytes.size > 64) {
+                        try {
+                            FileOutputStream(file).use { it.write(bytes) }
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (bmp != null) memCache.put(key, bmp)
+                            saved++
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                pruneDiskCacheIfNeeded()
+                mainHandler.post {
+                    onCachePrefetchResult?.invoke(saved, coords.size)
+                    invalidate()
+                }
+            }
+        } catch (_: Exception) {
+            onCachePrefetchResult?.invoke(0, coords.size)
+        }
+    }
+
     fun updatePhoneHeading(headingDeg: Double?) {
         if (!rotateWithPhone || touching || headingDeg == null || !headingDeg.isFinite()) return
         val target = Astro.norm360(headingDeg).toFloat()
@@ -248,13 +360,51 @@ class QiblaMapView(context: Context) : View(context) {
     fun shutdown() {
         mainHandler.removeCallbacks(longPressRunnable)
         northAnimator?.cancel()
+        zoomAnimator?.cancel()
+        velocityTracker?.recycle()
+        velocityTracker = null
         tileExecutor.shutdownNow()
     }
 
     override fun onDetachedFromWindow() {
         mainHandler.removeCallbacks(longPressRunnable)
         northAnimator?.cancel()
+        zoomAnimator?.cancel()
+        velocityTracker?.recycle()
+        velocityTracker = null
         super.onDetachedFromWindow()
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            val dx = scroller.currX - lastFlingX
+            val dy = scroller.currY - lastFlingY
+            lastFlingX = scroller.currX
+            lastFlingY = scroller.currY
+            if (dx != 0 || dy != 0) {
+                panByScreenDelta(dx.toFloat(), dy.toFloat())
+                postInvalidateOnAnimation()
+            }
+        }
+    }
+
+    private fun animateZoomAround(fx: Float, fy: Float, targetZoom: Double) {
+        val clamped = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        val anchor = screenToLatLon(fx, fy)
+        val startZoom = zoom
+        zoomAnimator?.cancel()
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                zoom = startZoom + (clamped - startZoom) * f
+                val (newSx, newSy) = latLonToScreen(anchor.lat, anchor.lon)
+                panByScreenDelta(fx - newSx, fy - newSy)
+                invalidate()
+            }
+            start()
+        }
     }
 
     private fun notifyState() {
@@ -292,6 +442,10 @@ class QiblaMapView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 northAnimator?.cancel()
+                zoomAnimator?.cancel()
+                scroller.forceFinished(true)
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain()?.also { it.addMovement(ev) }
                 touching = true
                 downX = ev.x
                 downY = ev.y
@@ -317,6 +471,7 @@ class QiblaMapView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                velocityTracker?.addMovement(ev)
                 val count = ev.pointerCount
                 if (count == 1) {
                     if (prevPointerCount != 1) {
@@ -391,6 +546,30 @@ class QiblaMapView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 mainHandler.removeCallbacks(longPressRunnable)
+                val wasSingleTap = ev.actionMasked == MotionEvent.ACTION_UP && prevPointerCount == 1 && !movedBeyondSlop
+                if (wasSingleTap) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastTapUpAt <= DOUBLE_TAP_MS && hypot(ev.x - lastTapUpX, ev.y - lastTapUpY) < 40f * dens) {
+                        animateZoomAround(ev.x, ev.y, (zoom + 1.2).coerceAtMost(MAX_ZOOM))
+                        lastTapUpAt = 0L
+                    } else {
+                        lastTapUpAt = now
+                        lastTapUpX = ev.x
+                        lastTapUpY = ev.y
+                    }
+                } else if (ev.actionMasked == MotionEvent.ACTION_UP && movedBeyondSlop && prevPointerCount == 1) {
+                    velocityTracker?.computeCurrentVelocity(1000)
+                    val vx = velocityTracker?.xVelocity?.toInt() ?: 0
+                    val vy = velocityTracker?.yVelocity?.toInt() ?: 0
+                    if (hypot(vx.toDouble(), vy.toDouble()) > 180.0) {
+                        lastFlingX = 0
+                        lastFlingY = 0
+                        scroller.fling(0, 0, vx, vy, -4000, 4000, -4000, 4000)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                velocityTracker?.recycle()
+                velocityTracker = null
                 touching = false
                 prevPointerCount = 0
                 parent?.requestDisallowInterceptTouchEvent(false)
@@ -418,9 +597,55 @@ class QiblaMapView(context: Context) : View(context) {
         if (!centerLat.isFinite() || width <= 0 || height <= 0) return
 
         drawTiles(c)
+        if (showMatGuide) drawMatGuide(c)
         drawSunCueIfDaytime(c)
         drawQiblaBeam(c)
         drawStandingPin(c)
+        drawScaleBarAndAttribution(c)
+    }
+
+    private fun drawMatGuide(c: Canvas) {
+        if (!Reliability.coordinates(pinLat, pinLon)) return
+        val bearing = QiblaMapMath.qiblaBearing(pinLat, pinLon)
+        if (!bearing.isFinite()) return
+        val (px, py) = latLonToScreen(pinLat, pinLon)
+        val screenAngleDeg = (bearing - mapBearingDeg).toFloat()
+        val w = 34f * dens
+        val h = 58f * dens
+        c.save()
+        c.translate(px, py)
+        c.rotate(screenAngleDeg)
+        // Draw a 3-column prayer row centered on the standing pin
+        for (col in -1..1) {
+            val ox = col * (w + 6f * dens)
+            val rect = RectF(ox - w / 2f, -h * 0.65f, ox + w / 2f, h * 0.35f)
+            c.drawRoundRect(rect, 4f * dens, 4f * dens, matFillPaint)
+            c.drawRoundRect(rect, 4f * dens, 4f * dens, matStrokePaint)
+            // Mihrab notch toward Qibla (top edge)
+            c.drawLine(ox - w * 0.25f, -h * 0.55f, ox, -h * 0.65f, matStrokePaint)
+            c.drawLine(ox + w * 0.25f, -h * 0.55f, ox, -h * 0.65f, matStrokePaint)
+        }
+        c.restore()
+    }
+
+    private fun drawScaleBarAndAttribution(c: Canvas) {
+        val mpp = QiblaMapMath.metersPerPixel(centerLat, zoom)
+        if (mpp.isFinite() && mpp > 0.0) {
+            val targetPx = 76.0 * dens
+            val rawMeters = mpp * targetPx
+            val niceSteps = doubleArrayOf(5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 50000.0, 100000.0, 500000.0)
+            val chosen = niceSteps.firstOrNull { it >= rawMeters * 0.6 } ?: niceSteps.last()
+            val barPx = (chosen / mpp).toFloat().coerceIn(28f * dens, 120f * dens)
+            val sx = 12f * dens
+            val sy = height - 50f * dens
+            c.drawLine(sx, sy - 4f * dens, sx, sy, scalePaint)
+            c.drawLine(sx, sy, sx + barPx, sy, scalePaint)
+            c.drawLine(sx + barPx, sy - 4f * dens, sx + barPx, sy, scalePaint)
+            val label = if (chosen >= 1000.0) "${(chosen / 1000.0).toInt()} km" else "${chosen.toInt()} m"
+            c.drawText(label, sx, sy - 6f * dens, labelPaint)
+        }
+        val attr = if (layer == Layer.SATELLITE) "© Esri" else "© OpenStreetMap"
+        c.drawText(attr, 12f * dens, 56f * dens, labelPaint)
     }
 
     private fun drawTiles(c: Canvas) {
@@ -655,6 +880,7 @@ class QiblaMapView(context: Context) : View(context) {
         val key = tileKey(prefix, z, x, y)
         memCache.get(key)?.let { return it }
         if (!inFlight.add(key)) return null
+        val requestedZoom = floor(zoom).toInt()
         try {
             tileExecutor.execute {
                 try {
@@ -662,17 +888,31 @@ class QiblaMapView(context: Context) : View(context) {
                     var bmp: Bitmap? = null
                     if (file.isFile && file.length() > 64L) {
                         bmp = BitmapFactory.decodeFile(file.absolutePath)
+                        if (bmp != null) {
+                            try { file.setLastModified(System.currentTimeMillis()) } catch (_: Exception) {}
+                        }
                     }
                     if (bmp == null) {
+                        // Skip downloading tiles from a zoom level the user already zoomed away from
+                        if (abs(floor(zoom).toInt() - requestedZoom) > 1) return@execute
                         val bytes = downloadTile(tileUrl(prefix, z, x, y))
                         if (bytes != null && bytes.size > 64) {
                             bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                             if (bmp != null) {
+                                consecutiveTileFailures.set(0)
+                                if (offlineReported) {
+                                    offlineReported = false
+                                    mainHandler.post { onOfflineChanged?.invoke(false) }
+                                }
                                 try {
                                     FileOutputStream(file).use { it.write(bytes) }
+                                    pruneDiskCacheIfNeeded()
                                 } catch (_: Exception) {
                                 }
                             }
+                        } else if (consecutiveTileFailures.incrementAndGet() >= 4 && !offlineReported) {
+                            offlineReported = true
+                            mainHandler.post { onOfflineChanged?.invoke(true) }
                         }
                     }
                     if (bmp != null) {
@@ -687,6 +927,23 @@ class QiblaMapView(context: Context) : View(context) {
             inFlight.remove(key)
         }
         return null
+    }
+
+    private fun pruneDiskCacheIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastPruneAt < 60_000L) return
+        lastPruneAt = now
+        val files = tileDiskDir.listFiles() ?: return
+        var total = 0L
+        for (f in files) total += f.length()
+        if (total <= MAX_DISK_CACHE_BYTES) return
+        val sorted = files.sortedBy { it.lastModified() }
+        val target = (MAX_DISK_CACHE_BYTES * 0.75).toLong()
+        for (f in sorted) {
+            if (total <= target) break
+            val len = f.length()
+            if (f.delete()) total -= len
+        }
     }
 
     private fun downloadTile(urlStr: String): ByteArray? {

@@ -42,4 +42,12 @@ class CitiesTest {
         Cities.removeSaved(ctx, 0)
         assertTrue(Cities.loadSaved(ctx).isEmpty())
     }
+
+    @Test fun nearestCityMatchesWithin50Km() {
+        val cairo = Cities.nearestCity(ctx, 30.05, 31.24, 50.0)
+        assertNotNull(cairo)
+        assertEquals("Cairo", cairo!!.en)
+        // Open ocean far from any city returns null
+        assertNull(Cities.nearestCity(ctx, 0.0, -30.0, 50.0))
+    }
 }

@@ -78,6 +78,16 @@
             android:authorities="com.sahl.qibla.union"
             android:exported="true"
             android:permission="com.sahl.permission.UNION" />
+        <service
+            android:name=".QiblaTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_kaaba"
+            android:label="@string/union_short_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <activity android:name=".SahlCrashActivity" android:exported="false" android:process=":crash" />
     </application>
 </manifest>
