@@ -146,6 +146,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val cleanlinessRadar = MagneticCleanlinessRadar()
     private val greenGyroHold = VerifiedGreenGyroHold()
     private val indoorLock = IndoorGyroLock()
+    private val inPlaceVerifier = InPlaceTurnVerifier()
+    private var carryLockedInPlace = false
+    private var carryLockedSpreadDeg = Double.NaN
     private var offset: Double? = null      // true heading − gyro heading
     private enum class Src { NONE, FAIR, AVG, GOOD, SKY, CARRY, WALL }   // where the current direction came from
     private var src = Src.NONE
@@ -1330,7 +1333,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         verifiedTrueHeadingDeg: Double,
         gyroHeadingDeg: Double,
         now: Long,
-        automatic: Boolean
+        automatic: Boolean,
+        inPlaceVerified: Boolean = false,
+        verifiedSpreadDeg: Double = Double.NaN
     ) {
         val st = indoorLock.anchorFromVerifiedGreen(
             verifiedTrueHeadingDeg = verifiedTrueHeadingDeg,
@@ -1344,6 +1349,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         tuner.setSunCalibrationActive(true)
         stepGate.reset()
         greenGyroHold.reset()
+        inPlaceVerifier.reset()
+        carryLockedInPlace = inPlaceVerified
+        carryLockedSpreadDeg = verifiedSpreadDeg
         src = Src.CARRY
         anchorAt = now
         stuckIndoorsSince = 0L
@@ -1353,14 +1361,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             if (automatic) handler.postDelayed({ guidance.pulse(50) }, 130)
         }
         if (automatic && chimeOn) guidance.playChime()
+        val spreadTxt = if (verifiedSpreadDeg.isFinite()) f1(verifiedSpreadDeg.coerceAtLeast(0.5)) else f1(IndoorGyroLock.BASE_DRIFT_DEG)
         Toast.makeText(
             this,
-            if (automatic) {
-                t("Clean spot locked! Walk calmly to your prayer mat (90s magnet-free)",
-                  "تم التقاط مكان نظيف! امشِ بهدوء لسجادتك (90 ث بدون مغناطيس)")
-            } else {
-                t("Locked for 90s — walk calmly to your prayer spot",
-                  "تم التثبيت لـ 90 ثانية — امشِ بهدوء إلى مكان الصلاة")
+            when {
+                inPlaceVerified -> t(
+                    "Horizontal field verified in place — locked (90s · ±${spreadTxt}°)",
+                    "تم التحقق من المجال الأفقي في مكانك — مثبّت (٩٠ ث · ±${spreadTxt}°)"
+                )
+                automatic -> t(
+                    "Clean spot locked! Walk calmly to your prayer mat (90s magnet-free)",
+                    "تم التقاط مكان نظيف! امشِ بهدوء لسجادتك (90 ث بدون مغناطيس)"
+                )
+                else -> t(
+                    "Locked for 90s — walk calmly to your prayer spot",
+                    "تم التثبيت لـ 90 ثانية — امشِ بهدوء إلى مكان الصلاة"
+                )
             },
             Toast.LENGTH_SHORT
         ).show()
@@ -1947,6 +1963,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         cleanlinessRadar.reset()
         greenGyroHold.reset()
         indoorLock.reset()
+        inPlaceVerifier.reset()
+        carryLockedInPlace = false
+        carryLockedSpreadDeg = Double.NaN
         stepGate.reset()
         tuner.reset()
     }
@@ -1960,6 +1979,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         lockEngine.resetLockState()
         greenGyroHold.reset()
         indoorLock.reset()
+        inPlaceVerifier.reset()
+        carryLockedInPlace = false
+        carryLockedSpreadDeg = Double.NaN
         if (wasMagnetFree) tuner.setSunCalibrationActive(false)
     }
 
@@ -2542,6 +2564,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
             }
             if (src == Src.GOOD && offset != null) {
+                inPlaceVerifier.reset()
                 greenGyroHold.onVerifiedGreen(
                     offsetDeg = offset!!,
                     gyroHeadingDeg = gh,
@@ -2559,6 +2582,43 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         } else {
             if (quality == Q.BAD || quality == Q.FAIR) {
                 hadIndoorInterference = true
+            }
+            // In-place horizontal-field (H0) + gentle turn verification for vertical floor/ceiling rebar
+            if (src != Src.GOOD && gameSensor != null) {
+                val fe = fieldError(now)
+                val he = if (bStrength.isFinite() && bDip.isFinite() && g.horizontalStrength > 0f) {
+                    InPlaceTurnVerifier.horizontalError(bStrength, bDip, g.horizontalStrength / 1000.0)
+                } else Double.NaN
+                val eligibleInPlace = fe != null && InPlaceTurnVerifier.isEligible(
+                    magAccuracy = magAccuracy,
+                    rotAccuracy = rotAccuracy,
+                    headingStable = stableNow,
+                    fusedVsRawDeg = liveFusedVsRawDeg(now),
+                    horizErr = he,
+                    dipErrDeg = fe.second,
+                    totalErr = fe.first
+                )
+                val turnSt = inPlaceVerifier.onSample(
+                    gameHeadingDeg = gh,
+                    trueHeadingDeg = trueH,
+                    turnRateDegPerSec = turnRateDegPerSec,
+                    eligible = eligibleInPlace,
+                    nowMs = now
+                )
+                if (turnSt.verified) {
+                    val verifiedTrueH = Astro.norm360(gh + turnSt.meanOffsetDeg)
+                    engageCarryInFromVerified(
+                        verifiedTrueHeadingDeg = verifiedTrueH,
+                        gyroHeadingDeg = gh,
+                        now = now,
+                        automatic = true,
+                        inPlaceVerified = true,
+                        verifiedSpreadDeg = turnSt.spreadDeg
+                    )
+                    return
+                }
+            } else {
+                inPlaceVerifier.reset()
             }
             if (src == Src.GOOD) {
                 val holdDeltaUt = cleanlinessRadar.lastSnapshot?.deltaUt ?: 0f
@@ -2972,19 +3032,34 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         // Live Hot / Cold Magnetic Field Cleanliness Card (strictly read-only diagnostic vs Earth baseline)
         val radarSnap = cleanlinessRadar.lastSnapshot
+        val feRender = fieldError(now)
+        val heRender = if (g != null && bStrength.isFinite() && bDip.isFinite() && g.horizontalStrength > 0f) {
+            InPlaceTurnVerifier.horizontalError(bStrength, bDip, g.horizontalStrength / 1000.0)
+        } else Double.NaN
+        val isFloorRebar = radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION ||
+            (feRender != null && InPlaceTurnVerifier.isVerticalRebarSignature(heRender, feRender.second))
+        val inPlaceSt = inPlaceVerifier.lastStatus
         val isMagnetFreeMode = src == Src.SKY || src == Src.CARRY || src == Src.WALL
+        val showTurnProgress = !isMagnetFreeMode && src != Src.GOOD &&
+            (inPlaceSt.state == InPlaceTurnVerifier.State.COLLECTING || inPlaceSt.state == InPlaceTurnVerifier.State.ELIGIBLE) &&
+            inPlaceSt.spanDeg >= 3.0
         val showRadar = !isMagnetFreeMode
         radarCard.visibility = if (showRadar) View.VISIBLE else View.GONE
         if (showRadar) {
             if (radarSnap != null) {
-                val radarColor = when (radarSnap.level) {
-                    MagneticCleanlinessRadar.Level.CLEAN -> SAHL_EMERALD
-                    MagneticCleanlinessRadar.Level.MODERATE -> SAHL_GOLD
-                    MagneticCleanlinessRadar.Level.STRONG -> SAHL_RED
+                val radarColor = when {
+                    showTurnProgress -> SAHL_GOLD
+                    radarSnap.level == MagneticCleanlinessRadar.Level.CLEAN -> SAHL_EMERALD
+                    radarSnap.level == MagneticCleanlinessRadar.Level.MODERATE -> SAHL_GOLD
+                    else -> SAHL_RED
                 }
-                meter.fraction = radarSnap.cleanlinessFraction
+                meter.fraction = if (showTurnProgress) inPlaceSt.progressFraction.coerceIn(0.1f, 0.95f) else radarSnap.cleanlinessFraction
                 meter.barColor = radarColor
-                meterTv.text = t("Magnetic Field Cleanliness", "نقاء المجال المغناطيسي")
+                meterTv.text = if (showTurnProgress) {
+                    t("In-Place Turn Verification", "التحقق بالدوران في مكانك")
+                } else {
+                    t("Magnetic Field Cleanliness", "نقاء المجال المغناطيسي")
+                }
                 meterTv.setTextColor(radarColor)
                 val measTxt = String.format(Locale.US, "%.1f", radarSnap.measuredUt)
                 val expTxt = String.format(Locale.US, "%.1f", radarSnap.expectedUt)
@@ -2995,21 +3070,24 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 radarUtTv.text = t("$measTxt / $expTxt µT · Δ $deltaTxt$dipSuffix", "$measTxt / $expTxt µT · فرق $deltaTxt$dipSuffix")
                 radarUtTv.setTextColor(radarColor)
                 radarCoachTv.setTextColor(radarColor)
-                radarCoachTv.text = when (radarSnap.coaching) {
-                    MagneticCleanlinessRadar.Coaching.VERIFIED ->
-                        t("Field matches Earth's baseline", "المجال مطابق للمعدل الطبيعي للأرض")
-                    MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED ->
-                        t("Field near baseline — calibrate sensor (figure-8) to lock", "المجال قريب من الطبيعي — عايِر الحساس بشكل 8 للقفل")
-                    MagneticCleanlinessRadar.Coaching.DIP_DISTORTION -> {
-                        val dipTxt = if (radarSnap.dipErrorDeg.isFinite()) f1(radarSnap.dipErrorDeg) else "—"
-                        t("Floor/ceiling metal tilting field vertically (Δdip $dipTxt°) — lift phone to chest height or step 1 m aside",
-                          "حديد الأرضية/السقف يُميل المجال عموديًا (فرق الميل $dipTxt°) — ارفع الهاتف لمستوى الصدر أو تحرّك مترًا")
+                radarCoachTv.text = when {
+                    showTurnProgress -> {
+                        val spanInt = inPlaceSt.spanDeg.roundToInt().coerceIn(0, 60)
+                        t("Verifying in place: ${spanInt}° / 60° — keep turning slowly",
+                          "جارٍ التحقق في مكانك: ${spanInt}° / 60° — واصل الدوران ببطء")
                     }
-                    MagneticCleanlinessRadar.Coaching.DROPPING ->
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.VERIFIED ->
+                        t("Field matches Earth's baseline", "المجال مطابق للمعدل الطبيعي للأرض")
+                    isFloorRebar ->
+                        t("Floor rebar detected — slowly lift phone straight up to eye height, or turn gently in place (60°) to lock without walking.",
+                          "حديد الأرضية يؤثر عموديًا — ارفع الهاتف ببطء لمستوى العين، أو استدر بهدوء في مكانك (٦٠°) للتثبيت دون المشي.")
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED ->
+                        t("Field near baseline — calibrate sensor (figure-8) to lock", "المجال قريب من الطبيعي — عايِر الحساس بشكل 8 للقفل")
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.DROPPING ->
                         t("Interference dropping — keep moving this way", "التشويش ينخفض — واصل التحرك في هذا الاتجاه")
-                    MagneticCleanlinessRadar.Coaching.CLOSER ->
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.CLOSER ->
                         t("Interference rising — step back from metal", "التشويش يرتفع — تراجع خطوة عن المعادن")
-                    MagneticCleanlinessRadar.Coaching.MOVE_AWAY ->
+                    else ->
                         t("Magnetic disturbance detected — move away from metal", "يوجد تشويش مغناطيسي — ابتعد عن المعادن أو المغناطيس")
                 }
                 val strokeClr = if (radarSnap.level == MagneticCleanlinessRadar.Level.CLEAN) SAHL_EMERALD else radarColor
@@ -3073,8 +3151,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         } else {
             carryLockBtn.visibility = View.GONE
             val stuckNow = !isMagnetFreeMode && hasValidLocation(now) &&
-                (quality == Q.BAD || (quality == Q.FAIR && src != Src.GOOD) ||
-                    radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION)
+                (quality == Q.BAD || (quality == Q.FAIR && src != Src.GOOD) || isFloorRebar || showTurnProgress)
             if (stuckNow) {
                 if (stuckIndoorsSince == 0L) stuckIndoorsSince = now
             } else {
@@ -3082,18 +3159,24 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             }
         }
 
-        val rescueDelayMs = if (radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION) 2_500L else 3_500L
-        val showIndoorRescue = !isMagnetFreeMode && stuckIndoorsSince > 0L && now - stuckIndoorsSince >= rescueDelayMs
+        val rescueDelayMs = if (showTurnProgress) 0L else if (isFloorRebar) 2_500L else 3_500L
+        val showIndoorRescue = !isMagnetFreeMode && (showTurnProgress || (stuckIndoorsSince > 0L && now - stuckIndoorsSince >= rescueDelayMs))
         indoorRescueCard.visibility = if (showIndoorRescue) View.VISIBLE else View.GONE
         if (showIndoorRescue) {
             val (_, sunAlt) = Astro.sun(nowMs, lat, lon)
             val (_, moonAlt) = Astro.moon(nowMs, lat, lon)
-            indoorRescueBodyTv.text = if (radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION) {
-                t("Floor/ceiling rebar is tilting the field. Lift your phone to chest/eye height or step near a window — it will auto-lock for 90s the instant it clears so you can walk back to your mat.",
-                  "حديد الأرضية/السقف يُميل المجال. ارفع الهاتف لمستوى الصدر أو اقترب من نافذة — سيُقفل تلقائيًا لـ 90 ثانية فور صفاء المجال لتعود إلى سجادتك.")
-            } else {
-                t("Walk slowly toward a window, doorway, or center of the room (you'll feel gentle ticks as interference drops). It auto-locks for 90s the instant a clean spot is found.",
-                  "تحرّك ببطء نحو نافذة أو باب أو وسط الغرفة (ستشعر بنبضات خفيفة كلما قلّ التشويش). سيُقفل تلقائيًا لـ 90 ثانية فور العثور على نقطة نظيفة.")
+            indoorRescueBodyTv.text = when {
+                showTurnProgress -> {
+                    val spanInt = inPlaceSt.spanDeg.roundToInt().coerceIn(0, 60)
+                    t("Verifying in place: ${spanInt}° / 60° — keep turning slowly",
+                      "جارٍ التحقق في مكانك: ${spanInt}° / 60° — واصل الدوران ببطء")
+                }
+                isFloorRebar ->
+                    t("Floor rebar detected — slowly lift phone straight up to eye height, or turn gently in place (60°) to lock without walking.",
+                      "حديد الأرضية يؤثر عموديًا — ارفع الهاتف ببطء لمستوى العين، أو استدر بهدوء في مكانك (٦٠°) للتثبيت دون المشي.")
+                else ->
+                    t("Walk slowly toward a window, doorway, or center of the room (you'll feel gentle ticks as interference drops). It auto-locks for 90s the instant a clean spot is found.",
+                      "تحرّك ببطء نحو نافذة أو باب أو وسط الغرفة (ستشعر بنبضات خفيفة كلما قلّ التشويش). سيُقفل تلقائيًا لـ 90 ثانية فور العثور على نقطة نظيفة.")
             }
             when {
                 sunAlt > 3.0 -> {
@@ -3328,12 +3411,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 isCarry -> {
                     val remSec = max(1L, ((indoorLockStatus?.remainingMs ?: 0L) + 999L) / 1000L)
-                    val driftTxt = formatUncertaintyDeg(indoorLockStatus?.estimatedDriftDeg ?: IndoorGyroLock.BASE_DRIFT_DEG)
-                    setStatus(
-                        t("Carry-in lock from clean spot — magnet-free (${remSec}s left · $driftTxt)$gpsNote$updatingLocNote",
-                          "قفل محمول من مكان نظيف — بدون مغناطيس (متبقي ${remSec} ث · $driftTxt)$gpsNote$updatingLocNote"),
-                        GREEN, GREEN_SOFT, R.drawable.ic_target
+                    val driftTxt = formatUncertaintyDeg(
+                        if (carryLockedInPlace && carryLockedSpreadDeg.isFinite()) carryLockedSpreadDeg.coerceAtLeast(indoorLockStatus?.estimatedDriftDeg ?: IndoorGyroLock.BASE_DRIFT_DEG)
+                        else (indoorLockStatus?.estimatedDriftDeg ?: IndoorGyroLock.BASE_DRIFT_DEG)
                     )
+                    val msg = if (carryLockedInPlace) {
+                        t("Horizontal field verified in place — locked (${remSec}s · $driftTxt)$gpsNote$updatingLocNote",
+                          "تم التحقق من المجال الأفقي في مكانك — مثبّت (${remSec} ث · $driftTxt)$gpsNote$updatingLocNote")
+                    } else {
+                        t("Carry-in lock from clean spot — magnet-free (${remSec}s left · $driftTxt)$gpsNote$updatingLocNote",
+                          "قفل محمول من مكان نظيف — بدون مغناطيس (متبقي ${remSec} ث · $driftTxt)$gpsNote$updatingLocNote")
+                    }
+                    setStatus(msg, GREEN, GREEN_SOFT, R.drawable.ic_target)
                 }
                 isSky -> {
                     val remSec = max(0L, (Reliability.SKY_HOLD_MAX_AGE_MS - (now - skyAnchorAt)) / 1000L)

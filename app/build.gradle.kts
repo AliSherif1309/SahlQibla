@@ -16,8 +16,8 @@ android {
         applicationId = "com.sahl.qibla"
         minSdk = 26
         targetSdk = 35
-        versionCode = 153
-        versionName = "2.53"
+        versionCode = 154
+        versionName = "2.54"
     }
 
     signingConfigs {
