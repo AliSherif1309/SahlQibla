@@ -145,10 +145,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val lockEngine = CompassLockEngine()
     private val cleanlinessRadar = MagneticCleanlinessRadar()
     private val greenGyroHold = VerifiedGreenGyroHold()
+    private val indoorLock = IndoorGyroLock()
     private var offset: Double? = null      // true heading − gyro heading
-    private enum class Src { NONE, FAIR, AVG, GOOD, SKY }   // where the current direction came from
+    private enum class Src { NONE, FAIR, AVG, GOOD, SKY, CARRY, WALL }   // where the current direction came from
     private var src = Src.NONE
     private var noFixSince = 0L
+    private var stuckIndoorsSince = 0L
     private var skyAnchorAt = 0L
     private var skyBodyIsMoon = false
 
@@ -199,11 +201,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var mapNorthBtn: NorthCompassButton
     private lateinit var mapRecenterBtn: ImageView
     private lateinit var mapRotateToggleBtn: TextView
+    private lateinit var mapWallAlignBtn: TextView
     private lateinit var mapMatGuideBtn: TextView
     private lateinit var mapOfflineBtn: TextView
     private lateinit var mapSavePinBtn: TextView
     private lateinit var mapOfflineBanner: TextView
     private lateinit var mapHintTv: TextView
+    private lateinit var wallLockPanel: LinearLayout
+    private lateinit var wallAngleTv: TextView
+    private lateinit var wallLockActionBtn: TextView
+    private lateinit var carryLockBtn: TextView
+    private lateinit var indoorRescueCard: LinearLayout
+    private lateinit var indoorRescueBodyTv: TextView
+    private lateinit var indoorRescueSkyBtn: TextView
     private lateinit var infoTv: TextView
     private lateinit var avgTv: TextView
     private lateinit var avgMeter: MeterView
@@ -593,6 +603,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         updateMapRotateToggle(false)
 
+        mapWallAlignBtn = TextView(this).apply {
+            textSize = 11.5f; setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isClickable = true
+            setOnClickListener {
+                val on = qiblaMapView.toggleWallAlignMode()
+                updateMapWallAlignButton(on)
+                render()
+            }
+        }
+        updateMapWallAlignButton(false)
+        mapControlsCol.addView(mapWallAlignBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
         mapMatGuideBtn = TextView(this).apply {
             textSize = 11.5f; setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(10), dp(7), dp(10), dp(7))
@@ -681,6 +704,69 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         })
         root.addView(mapContainer, LinearLayout.LayoutParams(MATCH_PARENT, mapHeightPx).apply { topMargin = dp(10) })
 
+        // Precision Map Wall-Lock panel (zero-magnet indoor compass anchor, shown when Wall Lock is active on Map)
+        wallLockPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(11), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(CARD_BG)
+                setStroke(dp(1), SAHL_EMERALD)
+                cornerRadius = dp(14).toFloat()
+            }
+        }
+        wallAngleTv = TextView(this).apply {
+            textSize = 15.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
+        }
+        wallLockPanel.addView(wallAngleTv)
+        wallLockPanel.addView(TextView(this).apply {
+            text = t(
+                "Rotate map so the green line matches a wall in front of you, point phone straight at it (or press top edge flat to the wall), then tap Lock.",
+                "أدِر الخريطة لتطابق الخط الأخضر مع جدار أمامك، وجّه أعلى الهاتف نحوه مباشرة (أو ألصق حافته بالجدار)، ثم اضغط تثبيت."
+            )
+            textSize = 12.5f; setTextColor(MUTED); gravity = Gravity.CENTER; setLineSpacing(0f, 1.15f)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+
+        val nudgeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        fun addNudgeBtn(label: String, deltaDeg: Float) {
+            nudgeRow.addView(TextView(this).apply {
+                text = label
+                textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(INK); gravity = Gravity.CENTER
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                background = GradientDrawable().apply {
+                    setColor(BG); setStroke(dp(1), RING); cornerRadius = dp(10).toFloat()
+                }
+                isClickable = true
+                setOnClickListener {
+                    qiblaMapView.nudgeBearing(deltaDeg)
+                    if (vibOn) guidance.pulse(12)
+                    render()
+                }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(3); marginEnd = dp(3) })
+        }
+        addNudgeBtn("−5°", -5f)
+        addNudgeBtn("−1°", -1f)
+        addNudgeBtn("+1°", 1f)
+        addNudgeBtn("+5°", 5f)
+        wallLockPanel.addView(nudgeRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        wallLockActionBtn = TextView(this).apply {
+            text = t("I'm Facing This Wall — Lock Qibla (2 min)", "أنا مقابل هذا الجدار — ثبّت القبلة (دقيقتان)")
+            textSize = 14.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = GradientDrawable().apply {
+                setColor(GREEN_SOFT); setStroke(dp(1), GREEN); cornerRadius = dp(12).toFloat()
+            }
+            setTextIcon(this, startRes = R.drawable.ic_target, tint = GREEN, sizeDp = 18)
+            isClickable = true
+            setOnClickListener { lockFromMapWall() }
+        }
+        wallLockPanel.addView(wallLockActionBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(9) })
+        root.addView(wallLockPanel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
         qView = QiblaView(this).apply {
             faceColor = if (dark) SAHL_CARD_DARK else Color.parseColor("#FBFAF7")
             tickColor = Color.parseColor(if (dark) "#3A544B" else "#B8B2A5")
@@ -741,6 +827,83 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         radarCard.addView(radarCoachTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(5) })
         root.addView(radarCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // One-tap Verified Carry-In Lock / Release Magnet-Free Lock button
+        carryLockBtn = TextView(this).apply {
+            textSize = 14f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = View.GONE
+            isClickable = true
+            setOnClickListener {
+                if (src == Src.CARRY || src == Src.WALL) {
+                    resetFix()
+                    Toast.makeText(
+                        this@MainActivity,
+                        t("Returned to live compass", "تمت العودة للبوصلة المباشرة"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    render()
+                } else {
+                    activateCarryInLock()
+                }
+            }
+        }
+        root.addView(carryLockBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // Smart Indoor Rescue Card (shown ONLY when stuck indoors with interference — zero clutter outdoors)
+        indoorRescueCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(14), dp(11), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(CARD_BG)
+                setStroke(dp(1), SAHL_GOLD)
+                cornerRadius = dp(14).toFloat()
+            }
+        }
+        indoorRescueCard.addView(TextView(this).apply {
+            text = t("Indoor Qibla — 100% Magnet-Free", "القبلة في الداخل — بدون مغناطيس")
+            textSize = 13.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD)
+            setTextIcon(this, startRes = R.drawable.ic_mosque, tint = GOLD, sizeDp = 16)
+        })
+        indoorRescueBodyTv = TextView(this).apply {
+            textSize = 12.5f; setTextColor(MUTED); setLineSpacing(0f, 1.15f)
+        }
+        indoorRescueCard.addView(indoorRescueBodyTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+        val rescueBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rescueBtnRow.addView(TextView(this).apply {
+            text = t("Align Building Wall", "طابِق جدار المبنى")
+            textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(GREEN); gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(GREEN_SOFT); setStroke(dp(1), GREEN); cornerRadius = dp(10).toFloat()
+            }
+            setTextIcon(this, startRes = R.drawable.ic_map, tint = GREEN, sizeDp = 16)
+            isClickable = true
+            setOnClickListener {
+                qiblaMapView.setWallAlignMode(true)
+                updateMapWallAlignButton(true)
+                setActiveMode(map = true, shadow = false)
+            }
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        indoorRescueSkyBtn = TextView(this).apply {
+            textSize = 13f; setTypeface(typeface, Typeface.BOLD); setTextColor(GOLD); gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(GOLD_SOFT); setStroke(dp(1), GOLD); cornerRadius = dp(10).toFloat()
+            }
+            isClickable = true
+            setOnClickListener {
+                val nowMs = System.currentTimeMillis()
+                val (_, sunAlt) = Astro.sun(nowMs, lat, lon)
+                val (_, moonAlt) = Astro.moon(nowMs, lat, lon)
+                shadowUseMoon = sunAlt <= 3.0 && moonAlt > 3.0
+                setActiveMode(map = false, shadow = true)
+            }
+        }
+        rescueBtnRow.addView(indoorRescueSkyBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        indoorRescueCard.addView(rescueBtnRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        root.addView(indoorRescueCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // One-tap Sky Auto-Tune button (shown in Sun/Moon mode when body is visible & gyro available)
         skyTuneBtn = TextView(this).apply {
@@ -1013,6 +1176,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         setTextIcon(mapMatGuideBtn, startRes = R.drawable.ic_mosque, tint = if (on) SAHL_EMERALD else Color.parseColor("#9AA7A1"), sizeDp = 14)
     }
 
+    private fun updateMapWallAlignButton(on: Boolean) {
+        mapWallAlignBtn.text = t("Wall lock", "قفل الجدار")
+        mapWallAlignBtn.setTextColor(if (on) SAHL_EMERALD else Color.parseColor("#D8E2DD"))
+        mapWallAlignBtn.background = GradientDrawable().apply {
+            setColor(if (on) Color.parseColor("#E612352A") else Color.parseColor("#E6091E18"))
+            setStroke(dp(1), if (on) SAHL_EMERALD else Color.parseColor("#669AA7A1"))
+            cornerRadius = dp(16).toFloat()
+        }
+        setTextIcon(mapWallAlignBtn, startRes = R.drawable.ic_target, tint = if (on) SAHL_EMERALD else SAHL_GOLD, sizeDp = 14)
+    }
+
     private fun updateMapBadges(qBearing: Double, customPin: Boolean, rotWithPhone: Boolean) {
         val badge = QiblaMapMath.formatBearingBadge(qBearing, ar)
         val km = if (!lat.isNaN()) String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt()) else "—"
@@ -1020,6 +1194,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         mapSavePinBtn.visibility = if (customPin) View.VISIBLE else View.GONE
         val wallDeg = qiblaMapView.wallAngleDeg()
         mapHintTv.text = when {
+            qiblaMapView.wallAlignMode ->
+                t("Align green line with wall in front of you", "طابِق الخط الأخضر مع الجدار أمامك")
             qiblaMapView.showMatGuide && wallDeg.isFinite() -> {
                 val deg = abs(wallDeg).roundToInt()
                 if (deg <= 2) t("Wall aligned with Qibla (0°)", "الجدار موازٍ للقبلة (0°)")
@@ -1029,7 +1205,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             customPin -> t("Custom pin · Tap GPS to reset", "دبوس مخصص · اضغط GPS لإعادة الضبط")
             else -> t("Two fingers to rotate · Long-press roof to move pin", "إصبعان للتدوير · اضغط مطولًا على السطح لنقل الدبوس")
         }
+        if (qiblaMapView.wallAlignMode && wallDeg.isFinite()) {
+            val deg = abs(wallDeg).roundToInt()
+            wallAngleTv.text = when {
+                deg <= 1 -> t("This wall faces the Qibla (0°)", "هذا الجدار يواجه القبلة مباشرة (0°)")
+                wallDeg > 0 -> t("Qibla is $deg° right of this wall", "القبلة $deg° يمين هذا الجدار")
+                else -> t("Qibla is $deg° left of this wall", "القبلة $deg° يسار هذا الجدار")
+            }
+        }
         updateMapRotateToggle(rotWithPhone)
+        updateMapWallAlignButton(qiblaMapView.wallAlignMode)
     }
 
     private fun updateModeButtons() {
@@ -1209,6 +1394,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         fun applySessionLock() {
             tuner.setSunCalibrationActive(true)
             stepGate.reset()
+            greenGyroHold.reset()
+            indoorLock.reset()
             offset = skyOffset
             src = Src.SKY
             anchorAt = now
@@ -1273,6 +1460,106 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         SahlUi.sahlDialog(this, t("Sky Calibration ($bodyName)", "المعايرة من $bodyName"), msg, actions = actions)
     }
 
+    /**
+     * Captures the currently verified strict Green lock into a 90-second magnet-free Carry-In Gyro Lock
+     * so the user can step from a clean spot (window, doorway, balcony) back to their indoor prayer spot
+     * without steel rebar or doorframes breaking their verified Qibla lock.
+     */
+    private fun activateCarryInLock() {
+        val now = SystemClock.elapsedRealtime()
+        val gh = gameHeading
+        val o = offset
+        val strictGreenLive = src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+            quality = evalQuality(now),
+            magAccuracy = magAccuracy,
+            rotAccuracy = rotAccuracy,
+            headingStable = isHeadingStable(now)
+        )
+        if (!strictGreenLive || gameSensor == null || gh == null || o == null ||
+            !Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS)) {
+            Toast.makeText(
+                this,
+                t("Wait for a verified green lock first", "انتظر قفلًا أخضر موثوقًا أولًا"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val verifiedTrueHeading = Astro.norm360(gh + o)
+        val st = indoorLock.anchorFromVerifiedGreen(
+            verifiedTrueHeadingDeg = verifiedTrueHeading,
+            gyroHeadingDeg = gh,
+            nowMs = now,
+            magAccuracy = magAccuracy,
+            strictGreenVerified = true,
+            settled = true
+        )
+        if (!st.isActive) return
+        tuner.setSunCalibrationActive(true)
+        stepGate.reset()
+        greenGyroHold.reset()
+        src = Src.CARRY
+        anchorAt = now
+        stuckIndoorsSince = 0L
+        smX = Double.NaN
+        if (vibOn) guidance.pulse(55)
+        Toast.makeText(
+            this,
+            t("Locked for 90s — walk calmly to your prayer spot", "تم التثبيت لـ 90 ثانية — امشِ بهدوء إلى مكان الصلاة"),
+            Toast.LENGTH_SHORT
+        ).show()
+        render()
+    }
+
+    /**
+     * Anchors the gyroscope directly to the true geographic azimuth of the building wall aligned
+     * on the Satellite/Street Map (`mapBearingDeg`), creating a 2-minute 100% magnet-free indoor
+     * Qibla compass that works day or night in steel/concrete buildings.
+     */
+    private fun lockFromMapWall() {
+        val now = SystemClock.elapsedRealtime()
+        val gh = gameHeading
+        if (lat.isNaN() || gameSensor == null) {
+            Toast.makeText(
+                this,
+                t("Gyroscope unavailable — use the wall angle above to align your mat",
+                  "الجيروسكوب غير متاح — استخدم زاوية الجدار أعلاه لمحاذاة السجادة"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (gh == null || !Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS)) {
+            Toast.makeText(
+                this,
+                t("Hold your phone flat facing the wall, then tap Lock",
+                  "أمسك الهاتف بشكل مستوٍ مقابل الجدار، ثم اضغط تثبيت"),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val wallAz = qiblaMapView.currentWallFacingAzimuthDeg()
+        val st = indoorLock.anchorFromMapWall(wallAz, gh, now)
+        if (!st.isActive) return
+        tuner.setSunCalibrationActive(true)
+        stepGate.reset()
+        greenGyroHold.reset()
+        offset = Reliability.skyCalibrationOffset(wallAz, gh)
+        src = Src.WALL
+        anchorAt = now
+        stuckIndoorsSince = 0L
+        smX = Double.NaN
+        qiblaMapView.setWallAlignMode(false)
+        updateMapWallAlignButton(false)
+        if (vibOn) guidance.pulse(60)
+        buildSettings()
+        setActiveMode(map = false, shadow = false)
+        Toast.makeText(
+            this,
+            t("Qibla locked from building wall (2 min magnet-free)",
+              "تم تثبيت القبلة من جدار المبنى (دقيقتان بدون مغناطيس)"),
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     // ---------------------------------------------------------------- Offline City Picker & Saved Places
 
     private fun pickerRow(text: String, iconRes: Int?, fg: Int, fill: Int, stroke: Int, bold: Boolean, onClick: () -> Unit) =
@@ -1302,9 +1589,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         lateinit var dialog: android.app.Dialog
         val rowLp = { LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) } }
 
-        // Live GPS option
+        // Live GPS option (keep existing coords visible indoors while waiting for a fresh GPS/Wi-Fi fix)
         box.addView(pickerRow(t("Use Live GPS", "استخدام GPS المباشر"), R.drawable.ic_location, GREEN, GREEN_SOFT, GREEN, true) {
-            restoredGpsSnapshot = false
+            restoredGpsSnapshot = !lat.isNaN()
             locSource = QiblaStore.SOURCE_GPS
             locAt = 0L
             permissionAsked = false
@@ -1661,7 +1948,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         settingsView.addView(sectionTitle(t("DEVICE COMPASS TRIM", "تصحيح بوصلة الجهاز")))
         val trimActive = deviceTrimDeg != 0.0
-        val hasAnyCalib = trimActive || src == Src.SKY || !tuner.isEmpty()
+        val hasAnyCalib = trimActive || src == Src.SKY || src == Src.CARRY || src == Src.WALL || !tuner.isEmpty()
         val trimCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -1841,9 +2128,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         settingsView.addView(SahlUnionApps.strip(this, MUTED))
     }
 
-    /** Forget the current direction, Sun Calibration, and cached roomBias / spot history cleanly. */
+    /** Forget the current direction, Sun/Wall/Carry locks, and cached roomBias / spot history cleanly. */
     private fun resetFix() {
-        offset = null; src = Src.NONE; fairSince = 0L; noFixSince = 0L; smX = Double.NaN
+        offset = null; src = Src.NONE; fairSince = 0L; noFixSince = 0L; stuckIndoorsSince = 0L; smX = Double.NaN
         anchorAt = 0L; skyAnchorAt = 0L; lastGoodAt = 0L; lastFuse = 0L; lastSpikeAt = 0L
         prevGameHeading = Double.NaN; prevGameAt = 0L; turnRateDegPerSec = 0.0
         rawMagHeading = null; rawMagAt = 0L
@@ -1853,19 +2140,21 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         lockEngine.resetLockState()
         cleanlinessRadar.reset()
         greenGyroHold.reset()
+        indoorLock.reset()
         stepGate.reset()
         tuner.reset()
     }
 
     /** Expire an aged gyro hold without discarding room-average spots being collected. */
     private fun expireHold() {
-        val wasSky = src == Src.SKY
+        val wasMagnetFree = src == Src.SKY || src == Src.CARRY || src == Src.WALL
         offset = null; src = Src.NONE; anchorAt = 0L; skyAnchorAt = 0L
         fairSince = 0L; smX = Double.NaN
         if (::guidance.isInitialized) guidance.resetAlignment()
         lockEngine.resetLockState()
         greenGyroHold.reset()
-        if (wasSky) tuner.setSunCalibrationActive(false)
+        indoorLock.reset()
+        if (wasMagnetFree) tuner.setSunCalibrationActive(false)
     }
 
     private fun register(type: Int): Sensor? = sm.getDefaultSensor(type)?.takeIf {
@@ -2173,6 +2462,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 if (gh != null) { prevGameHeading = gh; prevGameAt = now }
                 gameHeading = gh; gameAt = now
+                if (src == Src.CARRY || src == Src.WALL) {
+                    val lockSt = indoorLock.onGyroFrame(gh, up[2], turnRateDegPerSec, now)
+                    if (!lockSt.isActive) {
+                        val reasonMsg = when (lockSt.state) {
+                            IndoorGyroLock.State.INVALIDATED_MOTION ->
+                                t("Carry lock cleared after fast shake — please re-lock",
+                                  "تم إلغاء التثبيت بعد حركة سريعة — يرجى إعادة التثبيت")
+                            IndoorGyroLock.State.INVALIDATED_FLIP ->
+                                t("Carry lock cleared after phone flip — please re-lock",
+                                  "تم إلغاء التثبيت بعد قلب الهاتف — يرجى إعادة التثبيت")
+                            IndoorGyroLock.State.EXPIRED ->
+                                t("Magnet-free lock expired — refresh direction",
+                                  "انتهت مدة التثبيت بدون مغناطيس — حدّث الاتجاه")
+                            else -> null
+                        }
+                        expireHold()
+                        if (reasonMsg != null) {
+                            Toast.makeText(this, reasonMsg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
                 fuse(now)
             }
             Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR -> {
@@ -2253,7 +2563,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     rotAccuracy = rotAccuracy,
                     headingStable = isHeadingStable(now)
                 )
-                cleanlinessRadar.update(b.toFloat(), expectedUt, strictGreenNow, now)
+                val liveDipErr = fieldError(now)?.second ?: Double.NaN
+                cleanlinessRadar.update(
+                    measuredUt = b.toFloat(),
+                    expectedUt = expectedUt,
+                    strictGreenVerified = strictGreenNow,
+                    nowMs = now,
+                    dipErrorDeg = liveDipErr,
+                    magAccuracy = magAccuracy
+                )
                 if (rotSensor == null && gameSensor == null) fuse(now)
             }
         }
@@ -2314,6 +2632,46 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 return
             } else {
                 expireHold()
+            }
+        }
+        if (src == Src.WALL) {
+            val st = indoorLock.peek(gameHeading, now)
+            if (st.isActive) {
+                anchorAt = now
+                return
+            } else {
+                expireHold()
+            }
+        }
+        if (src == Src.CARRY) {
+            val st = indoorLock.peek(gameHeading, now)
+            if (!st.isActive) {
+                expireHold()
+            } else {
+                anchorAt = now
+                // Passively cross-check Carry-In Lock ONLY if user later reaches a settled strict Green spot
+                val g = geo
+                val gh = gameHeading
+                val mh = magHeading
+                if (g != null && gh != null && mh != null &&
+                    Reliability.fresh(now, magAt, CompassLockEngine.DUAL_SENSOR_FRESHNESS_MS)) {
+                    val qNow = evalQuality(now)
+                    val goodNow = CompassLockEngine.isStrictGreenLock(qNow, magAccuracy, rotAccuracy, isHeadingStable(now))
+                    val settledNow = lockEngine.updateGoodLock(goodNow, now)
+                    if (goodNow && settledNow) {
+                        val trueH = Reliability.applyDeviceTrim(Reliability.trueHeading(mh, g.declination.toDouble()), deviceTrimDeg)
+                        if (indoorLock.crossCheckWithSettledCleanGreen(trueH, gh, isSettledStrictGreen = true)) {
+                            expireHold()
+                            Toast.makeText(
+                                this,
+                                t("Clean field detected — resynced live compass", "تم رصد مجال نظيف — إعادة مزامنة البوصلة"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return
+                        }
+                    }
+                }
+                return
             }
         }
         val g = geo ?: return
@@ -2399,7 +2757,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     }
 
     private fun collectForAverage(d: Double, gh: Double, now: Long) {
-        if (!roomAverageEnabled || src == Src.SKY || tuner.sunCalibrationActive) return
+        if (!roomAverageEnabled || src == Src.SKY || src == Src.CARRY || src == Src.WALL || tuner.sunCalibrationActive) return
         val fe = fieldError(now) ?: return
         val activeInterference = quality == Q.BAD ||
             CompassTuner.earthFieldMatch(fe.first, fe.second) < CompassTuner.MIN_EARTH_FIELD_MATCH
@@ -2451,6 +2809,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS) &&
                 Reliability.fresh(now, skyAnchorAt, Reliability.SKY_HOLD_MAX_AGE_MS)
             ) Reliability.resolveSkyHeading(gh, o) else null
+        }
+        if ((src == Src.CARRY || src == Src.WALL) && gameSensor != null) {
+            val st = indoorLock.peek(gh, now)
+            if (st.isActive) {
+                return if (Reliability.fresh(now, gameAt, Reliability.SENSOR_MAX_AGE_MS)) st.headingDeg else null
+            } else {
+                expireHold()
+                return null
+            }
         }
         if ((geo?.horizontalStrength ?: 0f) < 5000f) return null
         if (src == Src.GOOD && gameSensor != null && gh != null &&
@@ -2508,7 +2875,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     private fun renderAverageBar() {
         val relevant = roomAverageEnabled && !shadowMode && !mapMode && method != "strict" && magSensor != null && gameSensor != null &&
-            src != Src.SKY && src != Src.GOOD
+            src != Src.SKY && src != Src.GOOD && src != Src.CARRY && src != Src.WALL
         avgMeter.visibility = if (relevant) View.VISIBLE else View.GONE
         avgTv.visibility = avgMeter.visibility
         if (!relevant) return
@@ -2633,6 +3000,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         calibCard.visibility = View.GONE
         radarCard.visibility = View.GONE
+        carryLockBtn.visibility = View.GONE
+        indoorRescueCard.visibility = View.GONE
+        wallLockPanel.visibility = View.GONE
         renderAverageBar()
     }
 
@@ -2642,10 +3012,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         renderSunCard(nowMs)
         if (lat.isNaN()) {
             mapContainer.visibility = View.GONE
+            wallLockPanel.visibility = View.GONE
             qView.visibility = View.VISIBLE
             turnTv.visibility = View.VISIBLE
             statusTv.visibility = View.VISIBLE
             radarCard.visibility = View.GONE
+            carryLockBtn.visibility = View.GONE
+            indoorRescueCard.visibility = View.GONE
             qView.shadowMode = false
             qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.headingDeg = null; qView.isLocked = false; qView.ringColor = RING; qView.invalidate()
             setTextIcon(turnTv, tint = INK)
@@ -2660,10 +3033,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         if (mapMode) {
             mapContainer.visibility = View.VISIBLE
+            wallLockPanel.visibility = if (qiblaMapView.wallAlignMode) View.VISIBLE else View.GONE
+            wallLockActionBtn.visibility = if (gameSensor != null) View.VISIBLE else View.GONE
             qView.visibility = View.GONE
             turnTv.visibility = View.GONE
             statusTv.visibility = View.GONE
             radarCard.visibility = View.GONE
+            carryLockBtn.visibility = View.GONE
+            indoorRescueCard.visibility = View.GONE
             calibCard.visibility = View.GONE
             skyTuneBtn.visibility = View.GONE
             kaabaTestBtn.visibility = View.GONE
@@ -2679,6 +3056,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             return
         }
         mapContainer.visibility = View.GONE
+        wallLockPanel.visibility = View.GONE
         qView.visibility = View.VISIBLE
         turnTv.visibility = View.VISIBLE
         statusTv.visibility = View.VISIBLE
@@ -2753,7 +3131,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         // Live Hot / Cold Magnetic Field Cleanliness Card (strictly read-only diagnostic vs Earth baseline)
         val radarSnap = cleanlinessRadar.lastSnapshot
-        val showRadar = src != Src.SKY
+        val isMagnetFreeMode = src == Src.SKY || src == Src.CARRY || src == Src.WALL
+        val showRadar = !isMagnetFreeMode
         radarCard.visibility = if (showRadar) View.VISIBLE else View.GONE
         if (showRadar) {
             if (radarSnap != null) {
@@ -2769,7 +3148,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 val measTxt = String.format(Locale.US, "%.1f", radarSnap.measuredUt)
                 val expTxt = String.format(Locale.US, "%.1f", radarSnap.expectedUt)
                 val deltaTxt = String.format(Locale.US, "%.1f", radarSnap.deltaUt)
-                radarUtTv.text = t("$measTxt / $expTxt µT · Δ $deltaTxt", "$measTxt / $expTxt µT · فرق $deltaTxt")
+                val dipSuffix = if (radarSnap.dipErrorDeg.isFinite() && radarSnap.dipErrorDeg >= CompassLockEngine.STRICT_DE_MAX) {
+                    t(" · Δdip ${f1(radarSnap.dipErrorDeg)}°", " · ميل ${f1(radarSnap.dipErrorDeg)}°")
+                } else ""
+                radarUtTv.text = t("$measTxt / $expTxt µT · Δ $deltaTxt$dipSuffix", "$measTxt / $expTxt µT · فرق $deltaTxt$dipSuffix")
                 radarUtTv.setTextColor(radarColor)
                 radarCoachTv.setTextColor(radarColor)
                 radarCoachTv.text = when (radarSnap.coaching) {
@@ -2777,6 +3159,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         t("Field matches Earth's baseline", "المجال مطابق للمعدل الطبيعي للأرض")
                     MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED ->
                         t("Field near baseline — calibrate sensor (figure-8) to lock", "المجال قريب من الطبيعي — عايِر الحساس بشكل 8 للقفل")
+                    MagneticCleanlinessRadar.Coaching.DIP_DISTORTION -> {
+                        val dipTxt = if (radarSnap.dipErrorDeg.isFinite()) f1(radarSnap.dipErrorDeg) else "—"
+                        t("Floor/ceiling metal tilting field vertically (Δdip $dipTxt°) — lift phone to chest height or step 1 m aside",
+                          "حديد الأرضية/السقف يُميل المجال عموديًا (فرق الميل $dipTxt°) — ارفع الهاتف لمستوى الصدر أو تحرّك مترًا")
+                    }
                     MagneticCleanlinessRadar.Coaching.DROPPING ->
                         t("Interference dropping — keep moving this way", "التشويش ينخفض — واصل التحرك في هذا الاتجاه")
                     MagneticCleanlinessRadar.Coaching.CLOSER ->
@@ -2808,12 +3195,78 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         // Calibration helper card (shown whenever magnetometer is not HIGH accuracy, or interference/wobble detected)
         val tunedRes = tuner.lastResult
         val highCal = highAccuracyCalibrated()
-        val needCalib = src != Src.SKY && magSensor != null && (quality == Q.BAD || !highCal || tunedRes.yawBiasDetected)
+        val needCalib = !isMagnetFreeMode && magSensor != null && (quality == Q.BAD || !highCal || tunedRes.yawBiasDetected)
         calibCard.visibility = if (needCalib) View.VISIBLE else View.GONE
         if (needCalib && calibExpanded) {
             val expectedUt = (g?.fieldStrength ?: 0f) / 1000.0
             val expectedDip = (g?.inclination ?: 0f).toDouble()
             calibView.update(bStrength, expectedUt, bDip, expectedDip, magAccuracy, rotAccuracy, ar, dark)
+        }
+
+        // Contextual Carry-In Lock / Release button + Smart Indoor Rescue Card
+        val strictGreenRightNow = !isMagnetFreeMode && src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+            quality = quality,
+            magAccuracy = magAccuracy,
+            rotAccuracy = rotAccuracy,
+            headingStable = isHeadingStable(now)
+        )
+        val indoorLockStatus = if (src == Src.CARRY || src == Src.WALL) indoorLock.peek(gameHeading, now) else null
+        if (src == Src.CARRY || src == Src.WALL) {
+            carryLockBtn.visibility = View.VISIBLE
+            carryLockBtn.text = t("Release magnet-free lock", "إلغاء التثبيت بدون مغناطيس")
+            carryLockBtn.setTextColor(MUTED)
+            setTextIcon(carryLockBtn, startRes = R.drawable.ic_close, tint = MUTED, sizeDp = 16)
+            carryLockBtn.background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT); setStroke(dp(1), RING); cornerRadius = dp(12).toFloat()
+            }
+            stuckIndoorsSince = 0L
+        } else if (strictGreenRightNow && gameSensor != null) {
+            carryLockBtn.visibility = View.VISIBLE
+            carryLockBtn.text = t("Carry lock indoors (90s magnet-free)", "احمل القفل للداخل (90 ث بدون مغناطيس)")
+            carryLockBtn.setTextColor(GREEN)
+            setTextIcon(carryLockBtn, startRes = R.drawable.ic_target, tint = GREEN, sizeDp = 18)
+            carryLockBtn.background = GradientDrawable().apply {
+                setColor(GREEN_SOFT); setStroke(dp(1), GREEN); cornerRadius = dp(12).toFloat()
+            }
+            stuckIndoorsSince = 0L
+        } else {
+            carryLockBtn.visibility = View.GONE
+            val stuckNow = !isMagnetFreeMode && hasValidLocation(now) &&
+                (quality == Q.BAD || (quality == Q.FAIR && src != Src.GOOD) ||
+                    radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION)
+            if (stuckNow) {
+                if (stuckIndoorsSince == 0L) stuckIndoorsSince = now
+            } else {
+                stuckIndoorsSince = 0L
+            }
+        }
+
+        val rescueDelayMs = if (radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION) 3_000L else 4_500L
+        val showIndoorRescue = !isMagnetFreeMode && stuckIndoorsSince > 0L && now - stuckIndoorsSince >= rescueDelayMs
+        indoorRescueCard.visibility = if (showIndoorRescue) View.VISIBLE else View.GONE
+        if (showIndoorRescue) {
+            val (_, sunAlt) = Astro.sun(nowMs, lat, lon)
+            val (_, moonAlt) = Astro.moon(nowMs, lat, lon)
+            indoorRescueBodyTv.text = if (radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.DIP_DISTORTION) {
+                t("Rebar in the floor/ceiling is tilting the compass. Lock from a building wall on the map, or lift the phone near a window and tap Carry Lock.",
+                  "حديد الأرضية/السقف يُميل البوصلة. ثبّت القبلة من جدار المبنى على الخريطة، أو ارفع الهاتف قرب نافذة واضغط احمل القفل.")
+            } else {
+                t("Heavy indoor metal interference. Align any building wall on the map for instant ±1° magnet-free Qibla — or get a green lock near a window and carry it in.",
+                  "تشويش معدني قوي في الداخل. طابِق أي جدار للمبنى على الخريطة لقبلة فورية بدقة ±1° بدون مغناطيس — أو احصل على قفل أخضر قرب نافذة واحمله للداخل.")
+            }
+            when {
+                sunAlt > 3.0 -> {
+                    indoorRescueSkyBtn.visibility = View.VISIBLE
+                    indoorRescueSkyBtn.text = t("Use Sun (${sunAlt.roundToInt()}°)", "استخدم الشمس (${sunAlt.roundToInt()}°)")
+                    setTextIcon(indoorRescueSkyBtn, startRes = R.drawable.ic_sun, tint = GOLD, sizeDp = 16)
+                }
+                moonAlt > 3.0 -> {
+                    indoorRescueSkyBtn.visibility = View.VISIBLE
+                    indoorRescueSkyBtn.text = t("Use Moon (${moonAlt.roundToInt()}°)", "استخدم القمر (${moonAlt.roundToInt()}°)")
+                    setTextIcon(indoorRescueSkyBtn, startRes = R.drawable.ic_moon, tint = GOLD, sizeDp = 16)
+                }
+                else -> indoorRescueSkyBtn.visibility = View.GONE
+            }
         }
 
         val raw = currentHeading()
@@ -2854,6 +3307,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 magSensor == null || rotSensor == null && accelSensor == null -> {
                     turnTv.text = t("No compass in this phone", "لا توجد بوصلة في هذا الهاتف")
                     setStatus(t("Switch to Sun & Moon mode above for magnet-free Qibla guidance.", "بدّل إلى وضع الشمس والقمر أعلاه لتحديد القبلة بدون بوصلة."), RED, RED_SOFT)
+                }
+                (src == Src.CARRY || src == Src.WALL) && gameHeading == null -> {
+                    turnTv.text = t("Hold the phone flat", "أمسك الهاتف بشكل مستوٍ")
+                    setStatus(t("Magnet-free lock active — hold screen flat to read the Qibla arrow.",
+                        "التثبيت بدون مغناطيس نشط — اجعل الشاشة مستوية لقراءة سهم القبلة."), GREEN, GREEN_SOFT, R.drawable.ic_target)
                 }
                 magHeading == null -> {
                     turnTv.text = t("Hold the phone flat", "أمسك الهاتف بشكل مستوٍ")
@@ -2903,15 +3361,16 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val h = Astro.norm360(Math.toDegrees(atan2(smY, smX)))
             val diff = Astro.norm180(q - h)
             val isSky = src == Src.SKY
-            val strictGreenLive = !isSky && src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+            val isWall = src == Src.WALL
+            val isCarry = src == Src.CARRY
+            val strictGreenLive = !isSky && !isWall && !isCarry && src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
                 quality = quality,
                 magAccuracy = magAccuracy,
                 rotAccuracy = rotAccuracy,
                 headingStable = isHeadingStable(now)
             )
-            val greenHoldActive = !isSky && src == Src.GOOD && highCal && greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING
-            val holding = !isSky && !greenHoldActive && !strictGreenLive
-            val trustworthy = !kaabaTestMode && (isSky || greenHoldActive || strictGreenLive)
+            val greenHoldActive = !isSky && !isWall && !isCarry && src == Src.GOOD && highCal && greenGyroHold.state == VerifiedGreenGyroHold.State.GYRO_HOLDING
+            val trustworthy = !kaabaTestMode && (isSky || isWall || isCarry || greenHoldActive || strictGreenLive)
             val ok = guide(diff, trustworthy, now)
             aligned = ok
             qView.qiblaRel = diff.toFloat()
@@ -2948,8 +3407,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val deg = abs(diff).toInt()
             val nearUncert = if (locSource == QiblaStore.SOURCE_GPS && locAcc > 0f && Reliability.isNearKaaba(lat, lon))
                 Reliability.bearingUncertaintyDeg(lat, lon, locAcc).toFloat() else 0f
+            val carryDriftDeg = if ((isWall || isCarry) && indoorLockStatus != null && indoorLockStatus.isActive)
+                indoorLockStatus.estimatedDriftDeg.toFloat() else 0f
             qView.uncertaintyDeg = when {
-                nearUncert >= 2f -> nearUncert
+                nearUncert >= 2f -> max(nearUncert, carryDriftDeg)
+                carryDriftDeg >= 2f -> carryDriftDeg
                 !trustworthy -> 8f
                 else -> 0f
             }
@@ -2999,9 +3461,9 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val updatingLocNote = if (locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot) {
                 t(" · Updating location…", " · جاري تحديث الموقع…")
             } else ""
-            val yawNote = if (!isSky && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
+            val yawNote = if (!isSky && !isWall && !isCarry && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
-            val trimNote = if (!isSky && deviceTrimDeg != 0.0) {
+            val trimNote = if (!isSky && !isWall && !isCarry && deviceTrimDeg != 0.0) {
                 val s = (if (deviceTrimDeg > 0) "+" else "") + f1(deviceTrimDeg) + "°"
                 t(" · Trim $s", " · تصحيح $s")
             } else ""
@@ -3012,6 +3474,24 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         t("Kaaba test mode — ~${distInt} m from Kaaba · bearing may vary by $errTxt$yawNote$trimNote$updatingLocNote",
                           "وضع اختبار الكعبة — على بُعد ~${distInt} م من الكعبة · قد يختلف الاتجاه $errTxt$yawNote$trimNote$updatingLocNote"),
                         ORANGE, ORANGE_SOFT, R.drawable.ic_flask
+                    )
+                }
+                isWall -> {
+                    val remSec = max(1L, ((indoorLockStatus?.remainingMs ?: 0L) + 999L) / 1000L)
+                    val driftTxt = formatUncertaintyDeg(indoorLockStatus?.estimatedDriftDeg ?: IndoorGyroLock.BASE_DRIFT_DEG)
+                    setStatus(
+                        t("Wall-locked from Map — magnet-free (${remSec}s left · $driftTxt)$gpsNote$updatingLocNote",
+                          "مثبّت من جدار الخريطة — بدون مغناطيس (متبقي ${remSec} ث · $driftTxt)$gpsNote$updatingLocNote"),
+                        GREEN, GREEN_SOFT, R.drawable.ic_target
+                    )
+                }
+                isCarry -> {
+                    val remSec = max(1L, ((indoorLockStatus?.remainingMs ?: 0L) + 999L) / 1000L)
+                    val driftTxt = formatUncertaintyDeg(indoorLockStatus?.estimatedDriftDeg ?: IndoorGyroLock.BASE_DRIFT_DEG)
+                    setStatus(
+                        t("Carry-in lock from clean spot — magnet-free (${remSec}s left · $driftTxt)$gpsNote$updatingLocNote",
+                          "قفل محمول من مكان نظيف — بدون مغناطيس (متبقي ${remSec} ث · $driftTxt)$gpsNote$updatingLocNote"),
+                        GREEN, GREEN_SOFT, R.drawable.ic_target
                     )
                 }
                 isSky -> {
