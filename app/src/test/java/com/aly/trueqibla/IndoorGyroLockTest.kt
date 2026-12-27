@@ -117,16 +117,25 @@ class IndoorGyroLockTest {
         assertEquals(IndoorGyroLock.State.INVALIDATED_FLIP, flip.state)
         assertFalse(flip.isActive)
 
-        // 4. Clean settled strict Green cross-check (> 8° divergence invalidates, <= 8° stays active)
+        // 4. Clean settled strict Green cross-check (> 8° divergence invalidates, <= 8° returns REFRESHED_LIVE)
         val divLock = IndoorGyroLock()
         divLock.anchorFromVerifiedGreen(200.0, 50.0, 1_000L, CompassLockEngine.ACCURACY_HIGH, true, true)
-        assertFalse(divLock.crossCheckWithSettledCleanGreen(cleanTrueHeadingDeg = 205.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = true))
+        assertEquals(
+            IndoorGyroLock.CleanFieldCheck.REFRESHED_LIVE,
+            divLock.checkSettledCleanGreen(cleanTrueHeadingDeg = 205.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = true)
+        )
         assertEquals(IndoorGyroLock.State.ACTIVE, divLock.state)
-        // Unsettled or non-green reading never invalidates even if far off
-        assertFalse(divLock.crossCheckWithSettledCleanGreen(cleanTrueHeadingDeg = 260.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = false))
+        // Unsettled or non-green reading returns NO_ACTION even if far off
+        assertEquals(
+            IndoorGyroLock.CleanFieldCheck.NO_ACTION,
+            divLock.checkSettledCleanGreen(cleanTrueHeadingDeg = 260.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = false)
+        )
         assertEquals(IndoorGyroLock.State.ACTIVE, divLock.state)
         // Settled strict Green reading 12° away immediately invalidates
-        assertTrue(divLock.crossCheckWithSettledCleanGreen(cleanTrueHeadingDeg = 212.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = true))
+        assertEquals(
+            IndoorGyroLock.CleanFieldCheck.INVALIDATED_DIVERGENCE,
+            divLock.checkSettledCleanGreen(cleanTrueHeadingDeg = 212.0, gyroHeadingDeg = 50.0, isSettledStrictGreen = true)
+        )
         assertEquals(IndoorGyroLock.State.INVALIDATED_DIVERGENCE, divLock.state)
     }
 

@@ -15,7 +15,7 @@ object QiblaMapMath {
     private const val R2D = 180.0 / PI
     private const val MAX_MERCATOR_LAT = 85.05112878
     const val TILE_SIZE_PX = 256.0
-    const val DEFAULT_BUILDING_ZOOM = 19.2
+    const val DEFAULT_BUILDING_ZOOM = 18.2
 
     data class GeoPoint(val lat: Double, val lon: Double)
 

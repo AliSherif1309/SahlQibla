@@ -244,33 +244,45 @@ class IndoorGyroLock {
         )
     }
 
+    enum class CleanFieldCheck {
+        NO_ACTION,
+        REFRESHED_LIVE,
+        INVALIDATED_DIVERGENCE
+    }
+
     /**
      * Cross-checks an active [Source.CARRY_GREEN] lock whenever the user enters a settled,
-     * genuinely clean strict Green field. If the clean magnetometer reading diverges beyond
-     * [CLEAN_DIVERGENCE_INVALIDATE_DEG] (8°), immediately invalidates the carried lock so
-     * gyro drift can never persist unnoticed.
-     *
-     * Never runs for [Source.MAP_WALL] because Map Wall lock is strictly magnet-free.
+     * genuinely clean strict Green field:
+     *  - Divergence `> 8°`: invalidates immediately ([CleanFieldCheck.INVALIDATED_DIVERGENCE]).
+     *  - Agreement `<= 8°`: signals caller to return smoothly to live strict Green ([CleanFieldCheck.REFRESHED_LIVE]).
+     *  - Never runs for [Source.MAP_WALL] because Map Wall lock is strictly magnet-free.
      */
-    fun crossCheckWithSettledCleanGreen(
+    fun checkSettledCleanGreen(
         cleanTrueHeadingDeg: Double?,
         gyroHeadingDeg: Double?,
         isSettledStrictGreen: Boolean
-    ): Boolean {
-        val off = lockedOffsetDeg ?: return false
-        if (state != State.ACTIVE || source != Source.CARRY_GREEN) return false
+    ): CleanFieldCheck {
+        val off = lockedOffsetDeg ?: return CleanFieldCheck.NO_ACTION
+        if (state != State.ACTIVE || source != Source.CARRY_GREEN) return CleanFieldCheck.NO_ACTION
         if (!isSettledStrictGreen || cleanTrueHeadingDeg == null || gyroHeadingDeg == null ||
             !cleanTrueHeadingDeg.isFinite() || !gyroHeadingDeg.isFinite()) {
-            return false
+            return CleanFieldCheck.NO_ACTION
         }
         val held = Astro.norm360(gyroHeadingDeg + off)
         val div = abs(Astro.norm180(cleanTrueHeadingDeg - held))
         if (div > CLEAN_DIVERGENCE_INVALIDATE_DEG) {
             invalidate(State.INVALIDATED_DIVERGENCE)
-            return true
+            return CleanFieldCheck.INVALIDATED_DIVERGENCE
         }
-        return false
+        return CleanFieldCheck.REFRESHED_LIVE
     }
+
+    fun crossCheckWithSettledCleanGreen(
+        cleanTrueHeadingDeg: Double?,
+        gyroHeadingDeg: Double?,
+        isSettledStrictGreen: Boolean
+    ): Boolean = checkSettledCleanGreen(cleanTrueHeadingDeg, gyroHeadingDeg, isSettledStrictGreen) ==
+        CleanFieldCheck.INVALIDATED_DIVERGENCE
 
     private fun computeDriftDeg(elapsedMs: Long): Double {
         val sec = (elapsedMs.coerceAtLeast(0L)) / 1000.0
