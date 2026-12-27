@@ -76,6 +76,9 @@ class QiblaMapView(context: Context) : View(context) {
     var showMatGuide: Boolean = false
         private set
 
+    var wallAlignMode: Boolean = false
+        private set
+
     var mapBearingDeg: Float = 0f
         private set
 
@@ -171,6 +174,28 @@ class QiblaMapView(context: Context) : View(context) {
         strokeWidth = 1.6f * dens
         style = Paint.Style.STROKE
     }
+    private val wallCasingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCC091E18.toInt()
+        strokeWidth = 6.5f * dens
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val wallLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = SAHL_EMERALD
+        strokeWidth = 2.6f * dens
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val wallSubGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x661FD199
+        strokeWidth = 1.2f * dens
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(6f * dens, 6f * dens), 0f)
+    }
+    private val wallArrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = SAHL_EMERALD
+        style = Paint.Style.FILL
+    }
     private val arrowPath = Path()
     private val srcRect = Rect()
     private val dstRect = RectF()
@@ -242,11 +267,37 @@ class QiblaMapView(context: Context) : View(context) {
         return showMatGuide
     }
 
+    fun setWallAlignMode(enabled: Boolean) {
+        if (wallAlignMode == enabled) return
+        wallAlignMode = enabled
+        if (enabled && rotateWithPhone) rotateWithPhone = false
+        notifyState()
+        invalidate()
+    }
+
+    fun toggleWallAlignMode(): Boolean {
+        setWallAlignMode(!wallAlignMode)
+        return wallAlignMode
+    }
+
+    /** Nudges map camera bearing by [deltaDeg] clockwise for precise <1° wall alignment. */
+    fun nudgeBearing(deltaDeg: Float) {
+        if (!deltaDeg.isFinite()) return
+        northAnimator?.cancel()
+        if (rotateWithPhone) rotateWithPhone = false
+        mapBearingDeg = Astro.norm360((mapBearingDeg + deltaDeg).toDouble()).toFloat()
+        notifyState()
+        invalidate()
+    }
+
+    /** True geographic azimuth (0..360°) pointing straight UP on the map (facing the aligned horizontal wall). */
+    fun currentWallFacingAzimuthDeg(): Double = Astro.norm360(mapBearingDeg.toDouble())
+
     /** Relative angle in degrees from the screen's horizontal wall reference to the Qibla direction. */
     fun wallAngleDeg(): Double {
         val q = currentQiblaBearing()
         if (!q.isFinite()) return Double.NaN
-        return Astro.norm180(q - mapBearingDeg)
+        return IndoorGyroLock.wallRelativeQiblaDeg(q, currentWallFacingAzimuthDeg())
     }
 
     fun currentPinLatLon(): Pair<Double, Double>? =
@@ -601,7 +652,58 @@ class QiblaMapView(context: Context) : View(context) {
         drawSunCueIfDaytime(c)
         drawQiblaBeam(c)
         drawStandingPin(c)
+        if (wallAlignMode) drawWallAlignSight(c)
         drawScaleBarAndAttribution(c)
+    }
+
+    /**
+     * Draws a precision T-square wall-alignment reticle across the map center:
+     *  - Bold horizontal emerald line to match any wall or building facade directly in front of the user.
+     *  - Subtle parallel dashed guide lines above/below + perpendicular side-wall guide for easy roof alignment.
+     *  - Clear upward arrow showing the exact "you face this way" direction whose True North azimuth is `mapBearingDeg`.
+     */
+    private fun drawWallAlignSight(c: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val margin = 16f * dens
+        val left = margin
+        val right = width - margin
+
+        // Subtle parallel & perpendicular T-square helper lines so any visible roof edge can be squared up
+        val gridOffset = 46f * dens
+        c.drawLine(left, cy - gridOffset, right, cy - gridOffset, wallSubGridPaint)
+        c.drawLine(left, cy + gridOffset, right, cy + gridOffset, wallSubGridPaint)
+        c.drawLine(cx, cy, cx, (cy + gridOffset * 1.4f).coerceAtMost(height - 54f * dens), wallSubGridPaint)
+
+        // Primary horizontal wall alignment line with dark casing for contrast over bright roofs
+        c.drawLine(left, cy, right, cy, wallCasingPaint)
+        c.drawLine(left, cy, right, cy, wallLinePaint)
+
+        // Short tick marks along the wall line
+        val tickStep = 36f * dens
+        val tickHalf = 5f * dens
+        var tx = cx + tickStep
+        while (tx < right - 8f * dens) {
+            c.drawLine(tx, cy - tickHalf, tx, cy + tickHalf, wallLinePaint)
+            c.drawLine(cx - (tx - cx), cy - tickHalf, cx - (tx - cx), cy + tickHalf, wallLinePaint)
+            tx += tickStep
+        }
+
+        // Upward "facing wall" arrow from center
+        val arrowLen = 44f * dens
+        val tipY = (cy - arrowLen).coerceAtLeast(56f * dens)
+        c.drawLine(cx, cy, cx, tipY + 6f * dens, wallCasingPaint)
+        c.drawLine(cx, cy, cx, tipY + 6f * dens, wallLinePaint)
+
+        val headSize = 10f * dens
+        arrowPath.reset()
+        arrowPath.moveTo(cx, tipY - 2f * dens)
+        arrowPath.lineTo(cx + headSize * 0.78f, tipY + headSize * 1.05f)
+        arrowPath.lineTo(cx, tipY + headSize * 0.65f)
+        arrowPath.lineTo(cx - headSize * 0.78f, tipY + headSize * 1.05f)
+        arrowPath.close()
+        c.drawPath(arrowPath, arrowStrokePaint)
+        c.drawPath(arrowPath, wallArrowFillPaint)
     }
 
     private fun drawMatGuide(c: Canvas) {

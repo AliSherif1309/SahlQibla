@@ -20,6 +20,7 @@ class MagneticCleanlinessRadar {
     enum class Coaching {
         VERIFIED,
         CALIBRATE_NEEDED,
+        DIP_DISTORTION,
         DROPPING,
         CLOSER,
         MOVE_AWAY
@@ -33,7 +34,8 @@ class MagneticCleanlinessRadar {
         val level: Level,
         val trend: Trend,
         val coaching: Coaching,
-        val cleanlinessFraction: Float
+        val cleanlinessFraction: Float,
+        val dipErrorDeg: Double = Double.NaN
     )
 
     companion object {
@@ -95,6 +97,27 @@ class MagneticCleanlinessRadar {
         expectedUt: Float,
         strictGreenVerified: Boolean,
         nowMs: Long
+    ): Snapshot? = update(
+        measuredUt = measuredUt,
+        expectedUt = expectedUt,
+        strictGreenVerified = strictGreenVerified,
+        nowMs = nowMs,
+        dipErrorDeg = Double.NaN,
+        magAccuracy = CompassLockEngine.ACCURACY_UNRELIABLE
+    )
+
+    /**
+     * Dip-aware overload: distinguishes vertical floor/ceiling rebar dip distortion
+     * ([Coaching.DIP_DISTORTION]) from sensor calibration need ([Coaching.CALIBRATE_NEEDED])
+     * when field magnitude is near baseline (`deltaUt < 4 µT`) yet [strictGreenVerified] is false.
+     */
+    fun update(
+        measuredUt: Float,
+        expectedUt: Float,
+        strictGreenVerified: Boolean,
+        nowMs: Long,
+        dipErrorDeg: Double,
+        magAccuracy: Int
     ): Snapshot? {
         if (!measuredUt.isFinite() || measuredUt < 1f) return lastSnapshot
         val safeExpected = if (expectedUt.isFinite() && expectedUt > 1f) expectedUt else DEFAULT_EXPECTED_UT
@@ -126,14 +149,21 @@ class MagneticCleanlinessRadar {
         val trendUt = if (refPoint != null) smoothedDeltaUt - refPoint.deltaUt else 0f
         val trend = if (refPoint != null) classifyTrend(smoothedDeltaUt, refPoint.deltaUt) else Trend.NEUTRAL
 
+        val strongDip = dipErrorDeg.isFinite() && dipErrorDeg >= CompassLockEngine.FAIR_DE_MAX
+        val dipBlocker = !strictGreenVerified &&
+            smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT &&
+            magAccuracy == CompassLockEngine.ACCURACY_HIGH &&
+            dipErrorDeg.isFinite() && dipErrorDeg >= CompassLockEngine.STRICT_DE_MAX
+
         val level = when {
             strictGreenVerified -> Level.CLEAN
-            smoothedDeltaUt < MODERATE_DELTA_MAX_UT -> Level.MODERATE
+            smoothedDeltaUt < MODERATE_DELTA_MAX_UT && !strongDip -> Level.MODERATE
             else -> Level.STRONG
         }
 
         val coaching = when {
             strictGreenVerified -> Coaching.VERIFIED
+            dipBlocker -> Coaching.DIP_DISTORTION
             smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT && trend == Trend.NEUTRAL -> Coaching.CALIBRATE_NEEDED
             trend == Trend.DROPPING -> Coaching.DROPPING
             trend == Trend.CLOSER -> Coaching.CLOSER
@@ -142,10 +172,14 @@ class MagneticCleanlinessRadar {
 
         // Cleanliness bar fraction: 1.0 when verified clean; otherwise mapped strictly below 0.85
         // so an unverified reading never visually looks 100% clean.
+        val magClean = (1f - (smoothedDeltaUt / MAX_METER_DELTA_UT)).coerceIn(0.05f, 0.78f)
+        val dipClean = if (dipErrorDeg.isFinite()) {
+            (1f - (dipErrorDeg.toFloat() / 16f)).coerceIn(0.05f, 0.78f)
+        } else 1f
         val cleanlinessFraction = if (strictGreenVerified) {
             (1f - (smoothedDeltaUt / MAX_METER_DELTA_UT) * 0.25f).coerceIn(0.85f, 1f)
         } else {
-            (1f - (smoothedDeltaUt / MAX_METER_DELTA_UT)).coerceIn(0.05f, 0.78f)
+            kotlin.math.min(magClean, dipClean)
         }
 
         val snap = Snapshot(
@@ -156,7 +190,8 @@ class MagneticCleanlinessRadar {
             level = level,
             trend = trend,
             coaching = coaching,
-            cleanlinessFraction = cleanlinessFraction
+            cleanlinessFraction = cleanlinessFraction,
+            dipErrorDeg = dipErrorDeg
         )
         lastSnapshot = snap
         return snap
