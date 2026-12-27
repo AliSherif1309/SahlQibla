@@ -87,6 +87,7 @@ class QiblaMapView(context: Context) : View(context) {
 
     private var gpsLat: Double = Double.NaN
     private var gpsLon: Double = Double.NaN
+    private var gpsAccuracyMeters: Float = -1f
     private var pinLat: Double = Double.NaN
     private var pinLon: Double = Double.NaN
     private var centerLat: Double = Double.NaN
@@ -174,27 +175,15 @@ class QiblaMapView(context: Context) : View(context) {
         strokeWidth = 1.6f * dens
         style = Paint.Style.STROKE
     }
-    private val wallCasingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCC091E18.toInt()
-        strokeWidth = 6.5f * dens
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val wallLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = SAHL_EMERALD
-        strokeWidth = 2.6f * dens
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val wallSubGridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x661FD199
-        strokeWidth = 1.2f * dens
-        style = Paint.Style.STROKE
-        pathEffect = DashPathEffect(floatArrayOf(6f * dens, 6f * dens), 0f)
-    }
-    private val wallArrowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = SAHL_EMERALD
+    private val gpsRingFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x221FD199
         style = Paint.Style.FILL
+    }
+    private val gpsRingStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x881FD199.toInt()
+        strokeWidth = 1.4f * dens
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(6f * dens, 5f * dens), 0f)
     }
     private val arrowPath = Path()
     private val srcRect = Rect()
@@ -223,10 +212,11 @@ class QiblaMapView(context: Context) : View(context) {
         }
     }
 
-    fun setGpsLocation(lat: Double, lon: Double) {
+    fun setGpsLocation(lat: Double, lon: Double, accuracyMeters: Float = -1f) {
         if (!Reliability.coordinates(lat, lon)) return
         gpsLat = lat
         gpsLon = lon
+        gpsAccuracyMeters = accuracyMeters
         if (!customPin || !pinLat.isFinite()) {
             pinLat = lat
             pinLon = lon
@@ -648,62 +638,23 @@ class QiblaMapView(context: Context) : View(context) {
         if (!centerLat.isFinite() || width <= 0 || height <= 0) return
 
         drawTiles(c)
-        if (showMatGuide) drawMatGuide(c)
+        drawGpsAccuracyCircle(c)
         drawSunCueIfDaytime(c)
         drawQiblaBeam(c)
         drawStandingPin(c)
-        if (wallAlignMode) drawWallAlignSight(c)
         drawScaleBarAndAttribution(c)
     }
 
-    /**
-     * Draws a precision T-square wall-alignment reticle across the map center:
-     *  - Bold horizontal emerald line to match any wall or building facade directly in front of the user.
-     *  - Subtle parallel dashed guide lines above/below + perpendicular side-wall guide for easy roof alignment.
-     *  - Clear upward arrow showing the exact "you face this way" direction whose True North azimuth is `mapBearingDeg`.
-     */
-    private fun drawWallAlignSight(c: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val margin = 16f * dens
-        val left = margin
-        val right = width - margin
-
-        // Subtle parallel & perpendicular T-square helper lines so any visible roof edge can be squared up
-        val gridOffset = 46f * dens
-        c.drawLine(left, cy - gridOffset, right, cy - gridOffset, wallSubGridPaint)
-        c.drawLine(left, cy + gridOffset, right, cy + gridOffset, wallSubGridPaint)
-        c.drawLine(cx, cy, cx, (cy + gridOffset * 1.4f).coerceAtMost(height - 54f * dens), wallSubGridPaint)
-
-        // Primary horizontal wall alignment line with dark casing for contrast over bright roofs
-        c.drawLine(left, cy, right, cy, wallCasingPaint)
-        c.drawLine(left, cy, right, cy, wallLinePaint)
-
-        // Short tick marks along the wall line
-        val tickStep = 36f * dens
-        val tickHalf = 5f * dens
-        var tx = cx + tickStep
-        while (tx < right - 8f * dens) {
-            c.drawLine(tx, cy - tickHalf, tx, cy + tickHalf, wallLinePaint)
-            c.drawLine(cx - (tx - cx), cy - tickHalf, cx - (tx - cx), cy + tickHalf, wallLinePaint)
-            tx += tickStep
-        }
-
-        // Upward "facing wall" arrow from center
-        val arrowLen = 44f * dens
-        val tipY = (cy - arrowLen).coerceAtLeast(56f * dens)
-        c.drawLine(cx, cy, cx, tipY + 6f * dens, wallCasingPaint)
-        c.drawLine(cx, cy, cx, tipY + 6f * dens, wallLinePaint)
-
-        val headSize = 10f * dens
-        arrowPath.reset()
-        arrowPath.moveTo(cx, tipY - 2f * dens)
-        arrowPath.lineTo(cx + headSize * 0.78f, tipY + headSize * 1.05f)
-        arrowPath.lineTo(cx, tipY + headSize * 0.65f)
-        arrowPath.lineTo(cx - headSize * 0.78f, tipY + headSize * 1.05f)
-        arrowPath.close()
-        c.drawPath(arrowPath, arrowStrokePaint)
-        c.drawPath(arrowPath, wallArrowFillPaint)
+    private fun drawGpsAccuracyCircle(c: Canvas) {
+        if (customPin || !Reliability.coordinates(gpsLat, gpsLon)) return
+        if (!gpsAccuracyMeters.isFinite() || gpsAccuracyMeters <= 15f) return
+        val mpp = QiblaMapMath.metersPerPixel(gpsLat, zoom)
+        if (!mpp.isFinite() || mpp <= 0.0) return
+        val radiusPx = (gpsAccuracyMeters / mpp).toFloat()
+        if (radiusPx < 16f * dens || radiusPx > max(width, height) * 0.9f) return
+        val (gx, gy) = latLonToScreen(gpsLat, gpsLon)
+        c.drawCircle(gx, gy, radiusPx, gpsRingFillPaint)
+        c.drawCircle(gx, gy, radiusPx, gpsRingStrokePaint)
     }
 
     private fun drawMatGuide(c: Canvas) {
@@ -732,22 +683,21 @@ class QiblaMapView(context: Context) : View(context) {
 
     private fun drawScaleBarAndAttribution(c: Canvas) {
         val mpp = QiblaMapMath.metersPerPixel(centerLat, zoom)
+        val topY = 64f * dens
+        val sx = 14f * dens
         if (mpp.isFinite() && mpp > 0.0) {
-            val targetPx = 76.0 * dens
+            val targetPx = 70.0 * dens
             val rawMeters = mpp * targetPx
             val niceSteps = doubleArrayOf(5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 50000.0, 100000.0, 500000.0)
             val chosen = niceSteps.firstOrNull { it >= rawMeters * 0.6 } ?: niceSteps.last()
-            val barPx = (chosen / mpp).toFloat().coerceIn(28f * dens, 120f * dens)
-            val sx = 12f * dens
-            val sy = height - 50f * dens
-            c.drawLine(sx, sy - 4f * dens, sx, sy, scalePaint)
-            c.drawLine(sx, sy, sx + barPx, sy, scalePaint)
-            c.drawLine(sx + barPx, sy - 4f * dens, sx + barPx, sy, scalePaint)
+            val barPx = (chosen / mpp).toFloat().coerceIn(28f * dens, 105f * dens)
+            c.drawLine(sx, topY - 4f * dens, sx, topY, scalePaint)
+            c.drawLine(sx, topY, sx + barPx, topY, scalePaint)
+            c.drawLine(sx + barPx, topY - 4f * dens, sx + barPx, topY, scalePaint)
             val label = if (chosen >= 1000.0) "${(chosen / 1000.0).toInt()} km" else "${chosen.toInt()} m"
-            c.drawText(label, sx, sy - 6f * dens, labelPaint)
+            val attr = if (layer == Layer.SATELLITE) "© Esri" else "© OSM"
+            c.drawText("$label · $attr", sx, topY + 13f * dens, labelPaint)
         }
-        val attr = if (layer == Layer.SATELLITE) "© Esri" else "© OpenStreetMap"
-        c.drawText(attr, 12f * dens, 56f * dens, labelPaint)
     }
 
     private fun drawTiles(c: Canvas) {
