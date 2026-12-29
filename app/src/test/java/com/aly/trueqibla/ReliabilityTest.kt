@@ -273,4 +273,25 @@ class ReliabilityTest {
         assertSame(first, second)
         assertEquals(2, first.size)
     }
+
+    @Test fun locationWaitPhaseDetectsOffSearchingAndSlowIndoorFix() {
+        assertEquals(
+            Reliability.LocationWaitPhase.IDLE,
+            Reliability.locationWaitPhase(locationEnabled = true, waiting = false, elapsedMs = 20_000L)
+        )
+        assertEquals(
+            Reliability.LocationWaitPhase.LOCATION_OFF,
+            Reliability.locationWaitPhase(locationEnabled = false, waiting = true, elapsedMs = 0L)
+        )
+        assertEquals(
+            Reliability.LocationWaitPhase.SEARCHING,
+            Reliability.locationWaitPhase(locationEnabled = true, waiting = true, elapsedMs = 3_500L)
+        )
+        assertEquals(
+            Reliability.LocationWaitPhase.SEARCHING_SLOW,
+            Reliability.locationWaitPhase(locationEnabled = true, waiting = true, elapsedMs = Reliability.LOCATION_SLOW_HINT_MS)
+        )
+        assertEquals(0L, Reliability.locationWaitSeconds(-500L))
+        assertEquals(12L, Reliability.locationWaitSeconds(12_400L))
+    }
 }

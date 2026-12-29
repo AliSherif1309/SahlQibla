@@ -5,11 +5,29 @@ import kotlin.math.*
 /** Conservative validity policies; all ages use elapsed realtime, never the wall clock. */
 object Reliability {
     const val LOCATION_MAX_AGE_MS = 10 * 60_000L
+    const val LOCATION_SHOW_ELAPSED_MS = 2_000L
+    const val LOCATION_SLOW_HINT_MS = 10_000L
     const val SENSOR_MAX_AGE_MS = 1500L
     const val HOLD_MAX_AGE_MS = 30_000L
     const val SKY_HOLD_MAX_AGE_MS = 120_000L
     const val MAX_DEVICE_TRIM_DEG = 20.0
     const val KAABA_CLOSE_RADIUS_M = 250.0
+
+    enum class LocationWaitPhase {
+        IDLE,
+        SEARCHING,
+        SEARCHING_SLOW,
+        LOCATION_OFF
+    }
+
+    fun locationWaitPhase(locationEnabled: Boolean, waiting: Boolean, elapsedMs: Long): LocationWaitPhase = when {
+        !waiting -> LocationWaitPhase.IDLE
+        !locationEnabled -> LocationWaitPhase.LOCATION_OFF
+        elapsedMs >= LOCATION_SLOW_HINT_MS -> LocationWaitPhase.SEARCHING_SLOW
+        else -> LocationWaitPhase.SEARCHING
+    }
+
+    fun locationWaitSeconds(elapsedMs: Long): Long = (elapsedMs / 1000L).coerceAtLeast(0L)
 
     /** East declination is positive: true azimuth = magnetic azimuth + declination. */
     fun trueHeading(magnetic: Double, declination: Double) = Astro.norm360(magnetic + declination)

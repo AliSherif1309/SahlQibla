@@ -213,6 +213,12 @@ class CompassLockEngine {
         return Pair(se, de)
     }
 
+    /** Progress fraction in [0f, 1f] for the clean-field settle timer (`GOOD_SETTLE_MS`). */
+    fun goodLockProgress(nowMs: Long): Float {
+        if (goodSince == 0L || nowMs < goodSince) return 0f
+        return ((nowMs - goodSince).toFloat() / GOOD_SETTLE_MS.toFloat()).coerceIn(0f, 1f)
+    }
+
     /**
      * Advances the clean-field `GOOD` lock settling timer with a brief 2-sample / 120 ms glitch grace.
      * Returns `true` only when the current frame IS `GOOD && calibrated` AND `nowMs - goodSince > 300 ms`.
