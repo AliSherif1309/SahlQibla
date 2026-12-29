@@ -186,4 +186,44 @@ class InstantCleanRawLockTest {
         assertFalse(InstantCleanRawLock.isVerticalRebarSignature(0.09, 5.5))
         assertFalse(InstantCleanRawLock.isVerticalRebarSignature(0.03, 3.0))
     }
+
+    @Test
+    fun reportsExactBlockerAndMonotonicProgressWhenCleanPocketSettles() {
+        val lock = InstantCleanRawLock()
+
+        // Clean pocket while walking/turning too fast (>= 25°/s)
+        val fast = lock.onSample(0.0, 20.0, 0.02, 1.0, 0.01, 28_000f, CompassLockEngine.ACCURACY_HIGH, 30.0, false, 1000L)
+        assertFalse(fast.locked)
+        assertEquals(InstantCleanRawLock.Blocker.MOVING_TOO_FAST, fast.blocker)
+
+        // Clean field at 18°/s (< strict 25°/s, >= horiz 15°/s) is eligible for STRICT_CLEAN -> SETTLING, not MOVING_TOO_FAST
+        val strictSlowTurn = lock.onSample(0.0, 20.0, 0.02, 1.0, 0.01, 28_000f, CompassLockEngine.ACCURACY_HIGH, 18.0, false, 1050L)
+        assertFalse(strictSlowTurn.locked)
+        assertEquals(InstantCleanRawLock.Blocker.SETTLING, strictSlowTurn.blocker)
+
+        // Standing still in clean pocket fills progress monotonically until locked
+        var prevProg = 0f
+        var locked = false
+        for (i in 0 until 6) {
+            val r = lock.onSample(0.0, 20.0, 0.02, 1.0, 0.01, 28_000f, CompassLockEngine.ACCURACY_HIGH, 2.0, false, 2000L + i * 50L)
+            assertTrue("Progress must not go backwards", r.progressFraction >= prevProg)
+            prevProg = r.progressFraction
+            if (r.locked) {
+                assertEquals(InstantCleanRawLock.Blocker.NONE, r.blocker)
+                assertEquals(1f, r.progressFraction, 1e-6f)
+                locked = true
+            } else {
+                assertEquals(InstantCleanRawLock.Blocker.SETTLING, r.blocker)
+            }
+        }
+        assertTrue(locked)
+
+        // Medium accuracy in clean field reports CALIBRATE_NEEDED (not INTERFERENCE)
+        val cal = lock.onSample(0.0, 20.0, 0.02, 1.0, 0.01, 28_000f, CompassLockEngine.ACCURACY_MEDIUM, 0.0, false, 3000L)
+        assertEquals(InstantCleanRawLock.Blocker.CALIBRATE_NEEDED, cal.blocker)
+
+        // Dirty field reports INTERFERENCE
+        val dirty = lock.onSample(0.0, 20.0, 0.25, 12.0, 0.20, 28_000f, CompassLockEngine.ACCURACY_HIGH, 0.0, false, 3050L)
+        assertEquals(InstantCleanRawLock.Blocker.INTERFERENCE, dirty.blocker)
+    }
 }

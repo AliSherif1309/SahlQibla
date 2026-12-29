@@ -352,4 +352,58 @@ class MagneticRadarAndMapTest {
         // Camera facing Doha Qibla (~252.8°): geographic North is rotated -252.8° (+107.2° clockwise)
         assertEquals(-252.8f, NorthCompassButton.needleRotationDeg(252.8f), 1e-4f)
     }
+
+    @Test
+    fun radarDistinguishesCleanPocketHoldStillAndMovingTooFastFromInterference() {
+        val radar = MagneticCleanlinessRadar()
+        val expected = 44.0f
+
+        // Clean field while moving too fast -> MOVING_TOO_FAST, MODERATE (not STRONG/red), below 0.85
+        val moving = radar.update(
+            measuredUt = 44.5f,
+            expectedUt = expected,
+            strictGreenVerified = false,
+            nowMs = 1_000L,
+            dipErrorDeg = 1.5,
+            magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+            rawFieldClean = true,
+            movingTooFast = true,
+            lockProgress = 0.0f
+        )!!
+        assertEquals(MagneticCleanlinessRadar.Coaching.MOVING_TOO_FAST, moving.coaching)
+        assertEquals(MagneticCleanlinessRadar.Level.MODERATE, moving.level)
+        assertTrue(moving.cleanlinessFraction < 0.85f)
+
+        // Clean field while holding still and settling (50%) -> HOLD_STILL_TO_LOCK, bar progresses
+        val settling = radar.update(
+            measuredUt = 44.5f,
+            expectedUt = expected,
+            strictGreenVerified = false,
+            nowMs = 1_150L,
+            dipErrorDeg = 1.5,
+            magAccuracy = CompassLockEngine.ACCURACY_HIGH,
+            rawFieldClean = true,
+            movingTooFast = false,
+            lockProgress = 0.5f
+        )!!
+        assertEquals(MagneticCleanlinessRadar.Coaching.HOLD_STILL_TO_LOCK, settling.coaching)
+        assertEquals(MagneticCleanlinessRadar.Level.MODERATE, settling.level)
+        assertTrue(settling.cleanlinessFraction > moving.cleanlinessFraction)
+        assertTrue(settling.cleanlinessFraction < 0.85f)
+
+        // Clean field with MEDIUM accuracy -> CALIBRATE_NEEDED (never HOLD_STILL_TO_LOCK or VERIFIED)
+        val med = radar.update(
+            measuredUt = 44.5f,
+            expectedUt = expected,
+            strictGreenVerified = false,
+            nowMs = 1_250L,
+            dipErrorDeg = 1.5,
+            magAccuracy = CompassLockEngine.ACCURACY_MEDIUM,
+            rawFieldClean = true,
+            movingTooFast = false,
+            lockProgress = 0.0f
+        )!!
+        assertEquals(MagneticCleanlinessRadar.Coaching.CALIBRATE_NEEDED, med.coaching)
+        assertNotEquals(MagneticCleanlinessRadar.Level.CLEAN, med.level)
+    }
 }

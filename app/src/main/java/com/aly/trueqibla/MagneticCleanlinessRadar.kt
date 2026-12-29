@@ -21,6 +21,8 @@ class MagneticCleanlinessRadar {
         VERIFIED,
         CALIBRATE_NEEDED,
         DIP_DISTORTION,
+        HOLD_STILL_TO_LOCK,
+        MOVING_TOO_FAST,
         DROPPING,
         CLOSER,
         MOVE_AWAY
@@ -35,7 +37,8 @@ class MagneticCleanlinessRadar {
         val trend: Trend,
         val coaching: Coaching,
         val cleanlinessFraction: Float,
-        val dipErrorDeg: Double = Double.NaN
+        val dipErrorDeg: Double = Double.NaN,
+        val lockProgress: Float = 0f
     )
 
     companion object {
@@ -117,7 +120,10 @@ class MagneticCleanlinessRadar {
         strictGreenVerified: Boolean,
         nowMs: Long,
         dipErrorDeg: Double,
-        magAccuracy: Int
+        magAccuracy: Int,
+        rawFieldClean: Boolean = false,
+        movingTooFast: Boolean = false,
+        lockProgress: Float = 0f
     ): Snapshot? {
         if (!measuredUt.isFinite() || measuredUt < 1f) return lastSnapshot
         val safeExpected = if (expectedUt.isFinite() && expectedUt > 1f) expectedUt else DEFAULT_EXPECTED_UT
@@ -154,20 +160,26 @@ class MagneticCleanlinessRadar {
             smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT &&
             magAccuracy == CompassLockEngine.ACCURACY_HIGH &&
             dipErrorDeg.isFinite() && dipErrorDeg >= CompassLockEngine.STRICT_DE_MAX
-
-        val level = when {
-            strictGreenVerified -> Level.CLEAN
-            smoothedDeltaUt < MODERATE_DELTA_MAX_UT && !strongDip -> Level.MODERATE
-            else -> Level.STRONG
-        }
+        val cleanPocketNow = rawFieldClean || (smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT && !strongDip && !dipBlocker)
+        val clampedProgress = lockProgress.coerceIn(0f, 1f)
 
         val coaching = when {
             strictGreenVerified -> Coaching.VERIFIED
+            magAccuracy != CompassLockEngine.ACCURACY_HIGH && cleanPocketNow -> Coaching.CALIBRATE_NEEDED
+            movingTooFast && cleanPocketNow -> Coaching.MOVING_TOO_FAST
+            rawFieldClean && !dipBlocker -> Coaching.HOLD_STILL_TO_LOCK
             dipBlocker -> Coaching.DIP_DISTORTION
             smoothedDeltaUt < CLEAN_BASELINE_DELTA_UT && trend == Trend.NEUTRAL -> Coaching.CALIBRATE_NEEDED
             trend == Trend.DROPPING -> Coaching.DROPPING
             trend == Trend.CLOSER -> Coaching.CLOSER
             else -> Coaching.MOVE_AWAY
+        }
+
+        val level = when {
+            strictGreenVerified -> Level.CLEAN
+            coaching == Coaching.HOLD_STILL_TO_LOCK || coaching == Coaching.MOVING_TOO_FAST -> Level.MODERATE
+            smoothedDeltaUt < MODERATE_DELTA_MAX_UT && !strongDip -> Level.MODERATE
+            else -> Level.STRONG
         }
 
         // Cleanliness bar fraction: 1.0 when verified clean; otherwise mapped strictly below 0.85
@@ -176,10 +188,11 @@ class MagneticCleanlinessRadar {
         val dipClean = if (dipErrorDeg.isFinite()) {
             (1f - (dipErrorDeg.toFloat() / 16f)).coerceIn(0.05f, 0.78f)
         } else 1f
-        val cleanlinessFraction = if (strictGreenVerified) {
-            (1f - (smoothedDeltaUt / MAX_METER_DELTA_UT) * 0.25f).coerceIn(0.85f, 1f)
-        } else {
-            kotlin.math.min(magClean, dipClean)
+        val cleanlinessFraction = when {
+            strictGreenVerified -> (1f - (smoothedDeltaUt / MAX_METER_DELTA_UT) * 0.25f).coerceIn(0.85f, 1f)
+            coaching == Coaching.HOLD_STILL_TO_LOCK || coaching == Coaching.MOVING_TOO_FAST ->
+                (0.55f + 0.28f * clampedProgress).coerceIn(0.55f, 0.83f)
+            else -> kotlin.math.min(magClean, dipClean)
         }
 
         val snap = Snapshot(
@@ -191,7 +204,8 @@ class MagneticCleanlinessRadar {
             trend = trend,
             coaching = coaching,
             cleanlinessFraction = cleanlinessFraction,
-            dipErrorDeg = dipErrorDeg
+            dipErrorDeg = dipErrorDeg,
+            lockProgress = if (strictGreenVerified) 1f else clampedProgress
         )
         lastSnapshot = snap
         return snap

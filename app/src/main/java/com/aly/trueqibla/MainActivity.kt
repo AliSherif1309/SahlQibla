@@ -99,6 +99,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     // render caches (eliminate per-frame allocations & repeated solar ephemeris loops)
     private var lastStatusKey = ""
+    private var lastLocBadgeKey = ""
     private var lastRadarStrokeColor = 0
     private var lastSunCardAt = 0L
     private var lastSunCardLat = Double.NaN
@@ -119,6 +120,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private var locLabel = ""
     private var locSource = QiblaStore.SOURCE_LAST_KNOWN
     private var restoredGpsSnapshot = false
+    private var locSearchStartedAt = 0L
     private var locationCancelSignal: CancellationSignal? = null
     private var geo: GeomagneticField? = null
     private var lastStoreLat = Double.NaN
@@ -1109,7 +1111,20 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         )
     }
 
-    private fun updateLocationBadge() {
+    private fun isSystemLocationEnabled(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                lm.isLocationEnabled
+            } else {
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun updateLocationBadge(now: Long = SystemClock.elapsedRealtime()) {
         val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
         val distM = if (!lat.isNaN()) Astro.distanceKm(lat, lon) * 1000.0 else Double.POSITIVE_INFINITY
         val bearingErr = if (nearKaaba && locSource == QiblaStore.SOURCE_GPS && locAcc > 0f)
@@ -1119,9 +1134,23 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val errSuffix = if (showErr) " · \u2066${formatUncertaintyDeg(bearingErr)}\u2069" else ""
         val isSahlAdhan = !lat.isNaN() && locSource == QiblaStore.SOURCE_SAHL_ADHAN && !nearKaaba
         val isUpdatingGps = locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot
+        val locEnabled = isSystemLocationEnabled()
+        val waitingForGps = lat.isNaN() || isUpdatingGps
+        val elapsedMs = if (waitingForGps && locSearchStartedAt > 0L) (now - locSearchStartedAt).coerceAtLeast(0L) else 0L
+        val waitPhase = Reliability.locationWaitPhase(locEnabled, waitingForGps, elapsedMs)
+        val waitSecs = Reliability.locationWaitSeconds(elapsedMs)
+        val waitSuffix = if (elapsedMs >= Reliability.LOCATION_SHOW_ELAPSED_MS) " (${waitSecs}${t("s", " ث")})" else ""
         val text = when {
-            lat.isNaN() -> t("Choose City / Enable GPS", "اختر مدينة / فعّل GPS")
-            isUpdatingGps -> t("Updating location…", "جاري تحديث الموقع…") +
+            lat.isNaN() && waitPhase == Reliability.LocationWaitPhase.LOCATION_OFF ->
+                t("Location is off — pick a city or enable GPS", "الموقع مغلق — اختر مدينة أو فعّل GPS")
+            lat.isNaN() && waitPhase == Reliability.LocationWaitPhase.SEARCHING_SLOW ->
+                t("GPS slow indoors$waitSuffix — tap to pick a city", "GPS بطيء في الداخل$waitSuffix — اضغط لاختيار مدينة")
+            lat.isNaN() -> t("Choose City / Enable GPS$waitSuffix", "اختر مدينة / فعّل GPS$waitSuffix")
+            isUpdatingGps && waitPhase == Reliability.LocationWaitPhase.LOCATION_OFF ->
+                t("Location is off", "الموقع مغلق") + (if (locLabel.isNotBlank()) " · $locLabel" else "")
+            isUpdatingGps && waitPhase == Reliability.LocationWaitPhase.SEARCHING_SLOW ->
+                t("Using saved location · GPS slow$waitSuffix", "استخدام الموقع المحفوظ · GPS بطيء$waitSuffix")
+            isUpdatingGps -> t("Updating location…$waitSuffix", "جاري تحديث الموقع…$waitSuffix") +
                 (if (locLabel.isNotBlank()) " · $locLabel" else "")
             locSource == QiblaStore.SOURCE_GPS -> t("Live GPS", "GPS مباشر") +
                 (if (locLabel.isNotBlank()) " · $locLabel" else "") + errSuffix
@@ -1133,6 +1162,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             else -> t("Saved: ", "محفوظ: ") + locLabel
         }
         val badgeIcon = when {
+            waitPhase == Reliability.LocationWaitPhase.LOCATION_OFF -> R.drawable.ic_warning
             lat.isNaN() || isUpdatingGps || locSource == QiblaStore.SOURCE_GPS -> R.drawable.ic_location
             nearKaaba && (locSource == QiblaStore.SOURCE_CITY || locSource == QiblaStore.SOURCE_SAHL_ADHAN) -> R.drawable.ic_warning
             locSource == QiblaStore.SOURCE_CITY -> R.drawable.ic_city
@@ -1141,8 +1171,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             else -> R.drawable.ic_location
         }
         val isLive = locSource == QiblaStore.SOURCE_GPS && !lat.isNaN() && !isUpdatingGps
-        val warnNear = nearKaaba && (!isLive || bearingErr >= 5.0)
+        val warnNear = waitPhase == Reliability.LocationWaitPhase.LOCATION_OFF || (nearKaaba && (!isLive || bearingErr >= 5.0))
         val badgeColor = when { warnNear -> ORANGE; isLive -> GREEN; else -> GOLD }
+        val badgeKey = "$badgeColor|$badgeIcon|$text"
+        if (badgeKey == lastLocBadgeKey) return
+        lastLocBadgeKey = badgeKey
         locBadge.text = text
         locBadge.setTextColor(badgeColor)
         setTextIcon(locBadge, startRes = badgeIcon, tint = badgeColor, sizeDp = 18)
@@ -2065,6 +2098,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         sm.unregisterListener(this)
         locationCancelSignal?.cancel()
         locationCancelSignal = null
+        locSearchStartedAt = 0L
         try { lm.removeUpdates(this) } catch (_: Exception) {}
         handler.removeCallbacksAndMessages(null)
         guidance.stopActive()
@@ -2101,6 +2135,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         locationCancelSignal?.cancel()
         locationCancelSignal = null
+        locSearchStartedAt = SystemClock.elapsedRealtime()
         try { lm.removeUpdates(this) } catch (_: SecurityException) {}
         val nearKaaba = !lat.isNaN() && Reliability.isNearKaaba(lat, lon)
         gpsFastMode = nearKaaba
@@ -2210,6 +2245,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         else "$source ±${l.accuracy.toInt()} ${t("m", "م")}"
         if (lat.isFinite() && (abs(lat - l.latitude) > 0.01 || abs(lon - l.longitude) > 0.01)) resetFix()
         restoredGpsSnapshot = false
+        locSearchStartedAt = 0L
         locAt = at
         lastLocProvider = l.provider ?: ""
         setLocation(l.latitude, l.longitude, if (l.hasAltitude()) l.altitude else 0.0,
@@ -2230,6 +2266,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         val nowEl = SystemClock.elapsedRealtime()
         val moved = lastStoreLat.isNaN() || abs(lastStoreLat - la) > 0.002 || abs(lastStoreLon - lo) > 0.002 || lastStoreSource != source
+        if (source != QiblaStore.SOURCE_GPS) locSearchStartedAt = 0L
         if (persist && QiblaStore.shouldPersistLocation(la, lo, acc, source, nowEl, lastStoreLat, lastStoreLon, lastStoreAcc, lastStoreSource, lastStoreAt)) {
             QiblaStore.save(this, la, lo, label, source, System.currentTimeMillis())
             lastStoreLat = la; lastStoreLon = lo; lastStoreAcc = acc; lastStoreSource = source; lastStoreAt = nowEl
@@ -2392,33 +2429,14 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 if (expectedUt > 1f && abs(b - expectedUt) / expectedUt >= CompassLockEngine.SPIKE_SE_THRESHOLD) {
                     lastSpikeAt = now
                 }
-                val strictGreenNow = src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
-                    quality = evalQuality(now),
-                    magAccuracy = magAccuracy,
-                    rotAccuracy = rotAccuracy,
-                    headingStable = isHeadingStable(now)
-                )
-                val liveDipErr = fieldError(now)?.second ?: Double.NaN
-                val snap = cleanlinessRadar.update(
-                    measuredUt = b.toFloat(),
-                    expectedUt = expectedUt,
-                    strictGreenVerified = strictGreenNow,
-                    nowMs = now,
-                    dipErrorDeg = liveDipErr,
-                    magAccuracy = magAccuracy
-                )
-                // Gentle sonar haptic tick while sweeping indoors toward a cleaner magnetic spot
-                if (snap != null && snap.coaching == MagneticCleanlinessRadar.Coaching.DROPPING &&
-                    vibOn && !mapMode && !shadowMode && !matMode && settingsView.visibility != View.VISIBLE &&
-                    src != Src.GOOD && src != Src.CARRY && src != Src.SKY && src != Src.WALL &&
-                    now - lastSonarPulseAt >= 480L) {
-                    lastSonarPulseAt = now
-                    guidance.pulse(12)
-                }
                 // Instant raw magnetometer + GAME_ROTATION_VECTOR clean lock (bypasses slow TYPE_ROTATION_VECTOR lag)
                 val gNow = geo
                 val ghNow = gameHeading
                 val rmNow = rawMagHeading
+                val feNowForRadar = fieldError(now)
+                var rawFieldCleanNow = false
+                var movingTooFastNow = false
+                var lockProgressNow = lockEngine.goodLockProgress(now)
                 if (gameSensor != null && ghNow != null && rmNow != null && gNow != null &&
                     Reliability.fresh(now, gameAt, CompassLockEngine.DUAL_SENSOR_FRESHNESS_MS) &&
                     src != Src.SKY && src != Src.WALL && src != Src.CARRY) {
@@ -2426,8 +2444,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         Reliability.trueHeading(rmNow, gNow.declination.toDouble()),
                         deviceTrimDeg
                     )
-                    val feNow = fieldError(now)
-                    if (feNow != null) {
+                    if (feNowForRadar != null) {
                         val heNow = InstantCleanRawLock.horizontalError(
                             bStrength,
                             bDip,
@@ -2437,8 +2454,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                         val rawRes = rawCleanLock.onSample(
                             gameHeadingDeg = ghNow,
                             rawTrueHeadingDeg = rawTrueH,
-                            se = feNow.first,
-                            de = feNow.second,
+                            se = feNowForRadar.first,
+                            de = feNowForRadar.second,
                             he = heNow,
                             horizontalStrengthNt = gNow.horizontalStrength,
                             magAccuracy = magAccuracy,
@@ -2446,6 +2463,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                             activeSpike = recentSpike,
                             nowMs = now
                         )
+                        rawFieldCleanNow = rawRes.blocker == InstantCleanRawLock.Blocker.SETTLING ||
+                            rawRes.blocker == InstantCleanRawLock.Blocker.MOVING_TOO_FAST ||
+                            rawRes.blocker == InstantCleanRawLock.Blocker.SPREAD_UNSTABLE ||
+                            rawRes.locked
+                        movingTooFastNow = rawRes.blocker == InstantCleanRawLock.Blocker.MOVING_TOO_FAST
+                        lockProgressNow = max(lockProgressNow, rawRes.progressFraction)
                         if (rawRes.locked) {
                             rawCleanLockAt = now
                             rawCleanLockMode = rawRes.mode
@@ -2471,6 +2494,32 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                             }
                         }
                     }
+                }
+                val strictGreenNow = src == Src.GOOD && CompassLockEngine.isStrictGreenLock(
+                    quality = evalQuality(now),
+                    magAccuracy = magAccuracy,
+                    rotAccuracy = rotAccuracy,
+                    headingStable = isHeadingStable(now)
+                )
+                val liveDipErr = feNowForRadar?.second ?: Double.NaN
+                val snap = cleanlinessRadar.update(
+                    measuredUt = b.toFloat(),
+                    expectedUt = expectedUt,
+                    strictGreenVerified = strictGreenNow,
+                    nowMs = now,
+                    dipErrorDeg = liveDipErr,
+                    magAccuracy = magAccuracy,
+                    rawFieldClean = rawFieldCleanNow,
+                    movingTooFast = movingTooFastNow,
+                    lockProgress = lockProgressNow
+                )
+                // Gentle sonar haptic tick while sweeping indoors toward a cleaner magnetic spot
+                if (snap != null && snap.coaching == MagneticCleanlinessRadar.Coaching.DROPPING &&
+                    vibOn && !mapMode && !shadowMode && !matMode && settingsView.visibility != View.VISIBLE &&
+                    src != Src.GOOD && src != Src.CARRY && src != Src.SKY && src != Src.WALL &&
+                    now - lastSonarPulseAt >= 480L) {
+                    lastSonarPulseAt = now
+                    guidance.pulse(12)
                 }
                 if (rotSensor == null && gameSensor == null) fuse(now)
             }
@@ -2954,6 +3003,10 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         val now = SystemClock.elapsedRealtime()
         val nowMs = System.currentTimeMillis()
         renderSunCard(nowMs)
+        val isUpdatingGpsNow = locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot
+        if (lat.isNaN() || isUpdatingGpsNow) {
+            updateLocationBadge(now)
+        }
         if (lat.isNaN()) {
             mapContainer.visibility = View.GONE
             qView.visibility = View.VISIBLE
@@ -2965,9 +3018,27 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             qView.shadowMode = false
             qView.qiblaRel = null; qView.sunRel = null; qView.moonRel = null; qView.headingDeg = null; qView.isLocked = false; qView.ringColor = RING; qView.invalidate()
             setTextIcon(turnTv, tint = INK)
-            turnTv.text = t("Finding your location…", "جارٍ تحديد موقعك…")
-            setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
-                        "شغّل الموقع (GPS) أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
+            val elapsedMs = if (locSearchStartedAt > 0L) (now - locSearchStartedAt).coerceAtLeast(0L) else 0L
+            val waitPhase = Reliability.locationWaitPhase(isSystemLocationEnabled(), waiting = true, elapsedMs = elapsedMs)
+            val waitSecs = Reliability.locationWaitSeconds(elapsedMs)
+            val waitSuffix = if (elapsedMs >= Reliability.LOCATION_SHOW_ELAPSED_MS) " (${waitSecs}${t("s", " ث")})" else ""
+            when (waitPhase) {
+                Reliability.LocationWaitPhase.LOCATION_OFF -> {
+                    turnTv.text = t("Location is off", "الموقع مغلق")
+                    setStatus(t("Enable Location (GPS) in device settings, or tap the location bar above to pick a city offline.",
+                                "فعّل الموقع (GPS) من إعدادات الجهاز، أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
+                }
+                Reliability.LocationWaitPhase.SEARCHING_SLOW -> {
+                    turnTv.text = t("GPS slow indoors$waitSuffix", "GPS بطيء في الداخل$waitSuffix")
+                    setStatus(t("Move near a window for a faster GPS fix, or tap the location bar above to pick a city offline.",
+                                "اقترب من نافذة لإشارة GPS أسرع، أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
+                }
+                else -> {
+                    turnTv.text = t("Finding your location…$waitSuffix", "جارٍ تحديد موقعك…$waitSuffix")
+                    setStatus(t("Turn on Location (GPS) or tap the location bar above to pick a city offline.",
+                                "شغّل الموقع (GPS) أو اضغط شريط الموقع أعلاه لاختيار مدينة بدون إنترنت."), ORANGE, ORANGE_SOFT)
+                }
+            }
             infoTv.text = ""; calibCard.visibility = View.GONE; skyTuneBtn.visibility = View.GONE; kaabaTestBtn.visibility = View.GONE
             return
         }
@@ -3079,10 +3150,11 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         radarCard.visibility = if (showRadar) View.VISIBLE else View.GONE
         if (showRadar) {
             if (radarSnap != null) {
-                val radarColor = when (radarSnap.level) {
-                    MagneticCleanlinessRadar.Level.CLEAN -> SAHL_EMERALD
-                    MagneticCleanlinessRadar.Level.MODERATE -> SAHL_GOLD
-                    MagneticCleanlinessRadar.Level.STRONG -> SAHL_RED
+                val radarColor = when {
+                    radarSnap.level == MagneticCleanlinessRadar.Level.CLEAN -> SAHL_EMERALD
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.HOLD_STILL_TO_LOCK -> SAHL_EMERALD
+                    radarSnap.level == MagneticCleanlinessRadar.Level.MODERATE -> SAHL_GOLD
+                    else -> SAHL_RED
                 }
                 meter.fraction = radarSnap.cleanlinessFraction
                 meter.barColor = radarColor
@@ -3097,9 +3169,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 radarUtTv.text = t("$measTxt / $expTxt µT · Δ $deltaTxt$dipSuffix", "$measTxt / $expTxt µT · فرق $deltaTxt$dipSuffix")
                 radarUtTv.setTextColor(radarColor)
                 radarCoachTv.setTextColor(radarColor)
+                val lockPct = (radarSnap.lockProgress * 100f).roundToInt().coerceIn(0, 99)
                 radarCoachTv.text = when {
                     radarSnap.coaching == MagneticCleanlinessRadar.Coaching.VERIFIED ->
                         t("Field matches Earth's baseline", "المجال مطابق للمعدل الطبيعي للأرض")
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.HOLD_STILL_TO_LOCK ->
+                        if (lockPct > 0) t("Clean spot — hold still to lock ($lockPct%)", "مكان نظيف — اثبت للقفل ($lockPct٪)")
+                        else t("Clean spot — hold still briefly to lock", "مكان نظيف — اثبت للحظة للقفل")
+                    radarSnap.coaching == MagneticCleanlinessRadar.Coaching.MOVING_TOO_FAST ->
+                        t("Clean spot — hold phone steady to lock", "مكان نظيف — ثبّت الهاتف بهدوء للقفل")
                     isFloorRebar ->
                         t("Floor rebar detected — hold still for 1s, or lift phone smoothly to chest/eye height for an instant 90s lock.",
                           "حديد الأرضية يؤثر عموديًا — اثبت للحظة، أو ارفع الهاتف لمستوى الصدر لقفل فوري لـ 90 ثانية.")
@@ -3275,6 +3353,18 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                     }
                     setStatus(msg, if (isLow) RED else ORANGE, if (isLow) RED_SOFT else ORANGE_SOFT)
                 }
+                radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.MOVING_TOO_FAST -> {
+                    turnTv.text = t("Hold still to lock…", "اثبت للقفل…")
+                    setStatus(t("Clean magnetic spot detected — hold the phone steady for a moment to lock.",
+                                "تم رصد مكان نظيف — ثبّت الهاتف للحظة للقفل."), GREEN, GREEN_SOFT, R.drawable.ic_target)
+                }
+                radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.HOLD_STILL_TO_LOCK -> {
+                    val lockPct = (radarSnap.lockProgress * 100f).roundToInt().coerceIn(0, 99)
+                    turnTv.text = if (lockPct > 0) t("Locking compass… $lockPct%", "جارٍ قفل البوصلة… $lockPct٪")
+                                  else t("Hold still to lock…", "اثبت للقفل…")
+                    setStatus(t("Clean magnetic spot — keep the phone flat and steady.",
+                                "مكان مغناطيسي نظيف — أبقِ الهاتف مستويًا وثابتًا."), GREEN, GREEN_SOFT, R.drawable.ic_target)
+                }
                 quality == Q.BAD && now - noFixSince > 8000 -> {
                     turnTv.text = t("Interference here", "يوجد تشويش هنا")
                     setStatus(t("Strong interference in this area. Try the middle of the room, near a window, or switch to Sun & Moon mode above.",
@@ -3409,7 +3499,15 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             val gpsNote = if (showGpsErr) t(" (GPS uncertainty $errTxt near Kaaba)",
                 " (دقة GPS $errTxt قرب الكعبة)") else ""
             val updatingLocNote = if (locSource == QiblaStore.SOURCE_GPS && locAt == 0L && restoredGpsSnapshot) {
-                t(" · Updating location…", " · جاري تحديث الموقع…")
+                val waitElapsed = if (locSearchStartedAt > 0L) (now - locSearchStartedAt).coerceAtLeast(0L) else 0L
+                val waitPhase = Reliability.locationWaitPhase(isSystemLocationEnabled(), waiting = true, elapsedMs = waitElapsed)
+                val waitSecs = Reliability.locationWaitSeconds(waitElapsed)
+                val waitSuffix = if (waitElapsed >= Reliability.LOCATION_SHOW_ELAPSED_MS) " (${waitSecs}${t("s", " ث")})" else ""
+                when (waitPhase) {
+                    Reliability.LocationWaitPhase.LOCATION_OFF -> t(" · Location is off", " · الموقع مغلق")
+                    Reliability.LocationWaitPhase.SEARCHING_SLOW -> t(" · GPS slow indoors$waitSuffix", " · GPS بطيء$waitSuffix")
+                    else -> t(" · Updating location…$waitSuffix", " · جاري تحديث الموقع…$waitSuffix")
+                }
             } else ""
             val yawNote = if (!isSky && !isWall && !isCarry && tunedRes.yawBiasDetected) t(" · Turning wobble detected (check magnetic case)",
                 " · تم رصد تشوّه أثناء الدوران (تحقق من الغطاء المغناطيسي)") else ""
@@ -3497,6 +3595,19 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                 }
                 quality == Q.FAIR -> setStatus(t("Sensor calibration: High — estimate only (small disturbance here).",
                                                  "معايرة الحساس: عالية — تقدير فقط (يوجد تشويش بسيط هنا).") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
+                !strictGreenLive && radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.MOVING_TOO_FAST ->
+                    setStatus(t("Clean spot — hold phone steady to lock$gpsNote$yawNote$trimNote$updatingLocNote",
+                                "مكان نظيف — ثبّت الهاتف للقفل$gpsNote$yawNote$trimNote$updatingLocNote"), GREEN, GREEN_SOFT, R.drawable.ic_target)
+                !strictGreenLive && radarSnap?.coaching == MagneticCleanlinessRadar.Coaching.HOLD_STILL_TO_LOCK -> {
+                    val lockPct = (radarSnap.lockProgress * 100f).roundToInt().coerceIn(0, 99)
+                    setStatus(
+                        if (lockPct > 0) t("Clean spot — locking ($lockPct%)…$gpsNote$yawNote$trimNote$updatingLocNote",
+                                           "مكان نظيف — جارٍ القفل ($lockPct٪)…$gpsNote$yawNote$trimNote$updatingLocNote")
+                        else t("Clean spot — hold still to lock…$gpsNote$yawNote$trimNote$updatingLocNote",
+                               "مكان نظيف — اثبت للقفل…$gpsNote$yawNote$trimNote$updatingLocNote"),
+                        GREEN, GREEN_SOFT, R.drawable.ic_target
+                    )
+                }
                 !strictGreenLive -> setStatus(t("Sensor calibration: High — stabilizing heading…",
                                                 "معايرة الحساس: عالية — جارٍ تثبيت الاتجاه…") + gpsNote + yawNote + trimNote + updatingLocNote, ORANGE, ORANGE_SOFT)
                 else -> setStatus(t("Sensor calibration: High — compass locked", "معايرة الحساس: عالية — البوصلة دقيقة") + gpsNote + yawNote + trimNote + updatingLocNote, GREEN, GREEN_SOFT)

@@ -23,12 +23,24 @@ class InstantCleanRawLock {
 
     enum class Mode { NONE, STRICT_CLEAN, HORIZONTAL_CLEAN }
 
+    enum class Blocker {
+        NONE,
+        CALIBRATE_NEEDED,
+        INTERFERENCE,
+        SPIKE,
+        MOVING_TOO_FAST,
+        SPREAD_UNSTABLE,
+        SETTLING
+    }
+
     data class Result(
         val locked: Boolean,
         val mode: Mode,
         val meanOffsetDeg: Double,
         val spreadDeg: Double,
-        val sampleCount: Int
+        val sampleCount: Int,
+        val progressFraction: Float = 0f,
+        val blocker: Blocker = Blocker.INTERFERENCE
     )
 
     companion object {
@@ -135,10 +147,10 @@ class InstantCleanRawLock {
                 consecutiveBad++
                 if (consecutiveBad >= MAX_CONSECUTIVE_BAD) {
                     samples.clear()
-                    return Result(false, Mode.NONE, Double.NaN, Double.NaN, 0)
+                    return Result(false, Mode.NONE, Double.NaN, Double.NaN, 0, 0f, Blocker.INTERFERENCE)
                 }
                 val spread = if (samples.size >= 2) circularSpreadDeg(samples.map { it.offsetDeg }) else 0.0
-                return Result(false, Mode.NONE, Double.NaN, spread, samples.size)
+                return Result(false, Mode.NONE, Double.NaN, spread, samples.size, progress(nowMs), Blocker.SETTLING)
             }
 
             consecutiveBad = 0
@@ -147,16 +159,24 @@ class InstantCleanRawLock {
             val spread = circularSpreadDeg(samples.map { it.offsetDeg })
             if (spread > maxSpreadDeg) {
                 samples.clear()
-                return Result(false, Mode.NONE, Double.NaN, spread, 0)
+                return Result(false, Mode.NONE, Double.NaN, spread, 0, 0f, Blocker.SPREAD_UNSTABLE)
             }
 
             val span = nowMs - samples.first().timeMs
             if (samples.size >= minSamples && span >= minSpanMs) {
                 val mean = circularMeanDeg(samples.map { it.offsetDeg })
-                return Result(true, Mode.NONE, mean, spread, samples.size)
+                return Result(true, Mode.NONE, mean, spread, samples.size, 1f, Blocker.NONE)
             }
 
-            return Result(false, Mode.NONE, Double.NaN, spread, samples.size)
+            return Result(false, Mode.NONE, Double.NaN, spread, samples.size, progress(nowMs), Blocker.SETTLING)
+        }
+
+        private fun progress(nowMs: Long): Float {
+            if (samples.isEmpty()) return 0f
+            val sampleFrac = (samples.size.toFloat() / minSamples.toFloat()).coerceIn(0f, 1f)
+            val span = (nowMs - samples.first().timeMs).coerceAtLeast(0L)
+            val spanFrac = (span.toFloat() / minSpanMs.toFloat()).coerceIn(0f, 1f)
+            return kotlin.math.min(sampleFrac, spanFrac).coerceIn(0f, 0.99f)
         }
     }
 
@@ -202,44 +222,69 @@ class InstantCleanRawLock {
         val anglesFinite = gameHeadingDeg.isFinite() && rawTrueHeadingDeg.isFinite()
         val offsetDeg = if (anglesFinite) Astro.norm180(rawTrueHeadingDeg - gameHeadingDeg) else Double.NaN
 
-        val baseOk = anglesFinite &&
-            magAccuracy == CompassLockEngine.ACCURACY_HIGH &&
+        val baseFieldOk = anglesFinite &&
             horizontalStrengthNt.isFinite() &&
             horizontalStrengthNt >= CompassLockEngine.MIN_HORIZONTAL_STRENGTH_NT &&
-            !activeSpike &&
             se.isFinite() && se >= 0.0 &&
-            de.isFinite() && de >= 0.0 &&
+            de.isFinite() && de >= 0.0
+
+        val strictFieldOk = baseFieldOk &&
+            se < CompassLockEngine.STRICT_SE_MAX &&
+            de < CompassLockEngine.STRICT_DE_MAX
+
+        val horizFieldOk = baseFieldOk &&
+            he.isFinite() && he >= 0.0 && he < HORIZ_MAX_HE &&
+            de < HORIZ_MAX_DE_DEG &&
+            se < HORIZ_MAX_SE
+
+        val baseOk = baseFieldOk &&
+            magAccuracy == CompassLockEngine.ACCURACY_HIGH &&
+            !activeSpike &&
             turnRateDegPerSec.isFinite()
 
         val strictEligible = baseOk &&
-            se < CompassLockEngine.STRICT_SE_MAX &&
-            de < CompassLockEngine.STRICT_DE_MAX &&
+            strictFieldOk &&
             abs(turnRateDegPerSec) < STRICT_MAX_TURN_RATE_DPS
 
         val horizEligible = baseOk &&
-            he.isFinite() && he >= 0.0 && he < HORIZ_MAX_HE &&
-            de < HORIZ_MAX_DE_DEG &&
-            se < HORIZ_MAX_SE &&
+            horizFieldOk &&
             abs(turnRateDegPerSec) < HORIZ_MAX_TURN_RATE_DPS
 
         val strictRes = strictBuf.push(offsetDeg, nowMs, strictEligible)
         val horizRes = horizBuf.push(offsetDeg, nowMs, horizEligible)
 
+        val movingTooFast = (strictFieldOk && turnRateDegPerSec.isFinite() && abs(turnRateDegPerSec) >= STRICT_MAX_TURN_RATE_DPS) ||
+            (!strictFieldOk && horizFieldOk && turnRateDegPerSec.isFinite() && abs(turnRateDegPerSec) >= HORIZ_MAX_TURN_RATE_DPS)
+
+        val bestProgress = maxOf(strictRes.progressFraction, horizRes.progressFraction)
+        val spreadReset = strictRes.blocker == Blocker.SPREAD_UNSTABLE || horizRes.blocker == Blocker.SPREAD_UNSTABLE
+
+        val blocker = when {
+            strictRes.locked || horizRes.locked -> Blocker.NONE
+            magAccuracy != CompassLockEngine.ACCURACY_HIGH -> Blocker.CALIBRATE_NEEDED
+            activeSpike -> Blocker.SPIKE
+            !(strictFieldOk || horizFieldOk) -> Blocker.INTERFERENCE
+            movingTooFast -> Blocker.MOVING_TOO_FAST
+            spreadReset -> Blocker.SPREAD_UNSTABLE
+            else -> Blocker.SETTLING
+        }
+
         return when {
             strictRes.locked -> {
-                val res = strictRes.copy(mode = Mode.STRICT_CLEAN)
+                val res = strictRes.copy(mode = Mode.STRICT_CLEAN, progressFraction = 1f, blocker = Blocker.NONE)
                 isLiveStrictClean = true
                 lastResult = res
                 res
             }
             horizRes.locked -> {
-                val res = horizRes.copy(mode = Mode.HORIZONTAL_CLEAN)
+                val res = horizRes.copy(mode = Mode.HORIZONTAL_CLEAN, progressFraction = 1f, blocker = Blocker.NONE)
                 isLiveStrictClean = false
                 lastResult = res
                 res
             }
             else -> {
-                val res = if (strictRes.sampleCount >= horizRes.sampleCount) strictRes else horizRes
+                val base = if (strictRes.sampleCount >= horizRes.sampleCount) strictRes else horizRes
+                val res = base.copy(progressFraction = bestProgress, blocker = blocker)
                 isLiveStrictClean = false
                 lastResult = res
                 res

@@ -351,4 +351,16 @@ class CompassLockEngineTest {
             )
         )
     }
+
+    @Test
+    fun goodLockProgressTracksSettleWindowFromZeroToOne() {
+        val engine = CompassLockEngine()
+        assertEquals(0f, engine.goodLockProgress(1_000L), 1e-6f)
+        assertFalse(engine.updateGoodLock(true, 1_000L))
+        assertEquals(0f, engine.goodLockProgress(1_000L), 1e-6f)
+        assertEquals(0.5f, engine.goodLockProgress(1_150L), 1e-4f)
+        assertEquals(1f, engine.goodLockProgress(1_350L), 1e-6f)
+        engine.resetLockState()
+        assertEquals(0f, engine.goodLockProgress(1_400L), 1e-6f)
+    }
 }
