@@ -9,4 +9,9 @@
     <string name="notif_qibla_badge">تذكير القبلة</string>
     <string name="notif_qibla_time_eve">غدًا · %1$s</string>
     <string name="notif_qibla_time_soon">بعد 15 دقيقة · %1$s</string>
+    <string name="sun_qibla_strip_left">☀ الشمس %1$d° · الكعبة %2$d° يسار الشمس</string>
+    <string name="sun_qibla_strip_right">☀ الشمس %1$d° · الكعبة %2$d° يمين الشمس</string>
+    <string name="sun_qibla_strip_aligned">☀ الشمس %1$d° · متطابقة مع الكعبة</string>
+    <string name="radar_anomaly_badge">⚠ |B| = %1$s µT · عايِر بشكل 8 أو تحقّق بالشمس</string>
+    <string name="distance_wgs84_label">%1$s كم (WGS-84)</string>
 </resources>

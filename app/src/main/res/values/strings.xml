@@ -9,4 +9,9 @@
     <string name="notif_qibla_badge">Qibla Reminder</string>
     <string name="notif_qibla_time_eve">Tomorrow · %1$s</string>
     <string name="notif_qibla_time_soon">In 15 min · %1$s</string>
+    <string name="sun_qibla_strip_left">☀ Sun %1$d° · Kaaba is %2$d° left of Sun</string>
+    <string name="sun_qibla_strip_right">☀ Sun %1$d° · Kaaba is %2$d° right of Sun</string>
+    <string name="sun_qibla_strip_aligned">☀ Sun %1$d° · Aligned with Kaaba</string>
+    <string name="radar_anomaly_badge">⚠ |B| = %1$s µT · Calibrate (figure-8) or verify with Sun</string>
+    <string name="distance_wgs84_label">%1$s km (WGS-84)</string>
 </resources>
