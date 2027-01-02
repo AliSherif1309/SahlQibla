@@ -78,6 +78,11 @@ class QiblaView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         color = Color.parseColor("#D4A63A")
     }
+    private val sunRayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(120, 229, 188, 84)
+    }
+    private var lastSunDashS = -1f
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -267,12 +272,17 @@ class QiblaView(context: Context) : View(context) {
                 c.restore()
             }
 
-            // the real sun, as a sanity check
+            // the real sun, as a sanity check (crisp golden disc + sunbeams + subtle dashed radial ray)
             sunRel?.let { a ->
                 c.save()
                 c.rotate(a, cx, cy)
-                fill.color = Color.parseColor("#F2B01E")
-                c.drawCircle(cx, 30 * s, 10 * s, fill)
+                if (lastSunDashS != s) {
+                    sunRayPaint.strokeWidth = 1.8f * s
+                    sunRayPaint.pathEffect = DashPathEffect(floatArrayOf(5 * s, 5 * s), 0f)
+                    lastSunDashS = s
+                }
+                c.drawLine(cx, cy - 22f * s, cx, 46f * s, sunRayPaint)
+                drawSun(c, cx, 30 * s, 8.2f * s)
                 c.restore()
             }
         }

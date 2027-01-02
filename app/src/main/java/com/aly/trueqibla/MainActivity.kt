@@ -248,6 +248,13 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private lateinit var skyTuneBtn: TextView
     private lateinit var kaabaTestBtn: TextView
     private lateinit var locBadge: TextView
+    private lateinit var nextPrayerPill: TextView
+    private lateinit var sunQiblaStrip: TextView
+    private lateinit var interferenceBadgeTv: TextView
+    private var lastPrayerPillQueryAt = 0L
+    private var lastSunQiblaStripKey = ""
+    private var lastAnomalyBadgeKey = ""
+    private var cachedSunCanVerify = false
     private lateinit var calibCard: LinearLayout
     private lateinit var calibToggleTv: TextView
     private lateinit var calibView: CalibrationView
@@ -270,6 +277,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
     private val ticker = object : Runnable {
         override fun run() {
             render()
+            refreshNextPrayerPill(force = false)
             handler.postDelayed(this, 80)
         }
     }
@@ -279,6 +287,90 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             ioExecutor.execute(task)
         } catch (_: RejectedExecutionException) {
         }
+    }
+
+    private fun refreshNextPrayerPill(force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - lastPrayerPillQueryAt < 60_000L) return
+        lastPrayerPillQueryAt = nowMs
+        val isArabic = ar
+        runIo {
+            val next = SahlPrayerPillClient.query(applicationContext, isArabic, nowMs)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (next == null) {
+                    nextPrayerPill.visibility = View.GONE
+                } else {
+                    nextPrayerPill.text = next.label
+                    nextPrayerPill.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun updateSunQiblaStrip(nowMs: Long) {
+        if (lat.isNaN() || lon.isNaN()) {
+            cachedSunCanVerify = false
+            sunQiblaStrip.visibility = View.GONE
+            return
+        }
+        val v = SunQiblaCalculator.verify(nowMs, lat, lon)
+        cachedSunCanVerify = v.canVerifyNow
+        if (!v.canVerifyNow) {
+            sunQiblaStrip.visibility = View.GONE
+            return
+        }
+        val sunDeg = v.solar.azimuthDeg.roundToInt() % 360
+        val deltaRounded = v.sunToKaabaDeltaDeg.roundToInt()
+        val absDelta = abs(deltaRounded)
+        val distText = if (v.kaaba.distanceKm.isFinite()) {
+            String.format(Locale.US, "%,.1f", v.kaaba.distanceKm)
+        } else "—"
+        val key = "$sunDeg|$deltaRounded|$distText|$ar"
+        if (key != lastSunQiblaStripKey) {
+            lastSunQiblaStripKey = key
+            val anglePart = when {
+                absDelta == 0 -> t(
+                    "☀ Sun $sunDeg° · Aligned with Kaaba",
+                    "☀ الشمس $sunDeg° · متطابقة مع الكعبة"
+                )
+                deltaRounded < 0 -> t(
+                    "☀ Sun $sunDeg° · Kaaba is $absDelta° left of Sun",
+                    "☀ الشمس $sunDeg° · الكعبة $absDelta° يسار الشمس"
+                )
+                else -> t(
+                    "☀ Sun $sunDeg° · Kaaba is $absDelta° right of Sun",
+                    "☀ الشمس $sunDeg° · الكعبة $absDelta° يمين الشمس"
+                )
+            }
+            sunQiblaStrip.text = "$anglePart · $distText ${t("km", "كم")}"
+        }
+        sunQiblaStrip.visibility = View.VISIBLE
+    }
+
+    private fun updateInterferenceBadge() {
+        val anomaly = SunQiblaCalculator.evaluateFieldStrength(bStrength)
+        if (!anomaly.isAnomalous) {
+            interferenceBadgeTv.visibility = View.GONE
+            return
+        }
+        val fieldTxt = f1(anomaly.fieldUt)
+        val key = "${anomaly.status}|$fieldTxt|$cachedSunCanVerify|$ar"
+        if (key != lastAnomalyBadgeKey) {
+            lastAnomalyBadgeKey = key
+            interferenceBadgeTv.text = if (cachedSunCanVerify) {
+                t(
+                    "⚠ |B| = $fieldTxt µT · Calibrate (figure-8) or tap to verify with Sun",
+                    "⚠ |B| = $fieldTxt µT · عايِر بشكل 8 أو اضغط للتحقق بالشمس"
+                )
+            } else {
+                t(
+                    "⚠ |B| = $fieldTxt µT · Magnetic anomaly — calibrate (figure-8)",
+                    "⚠ |B| = $fieldTxt µT · شذوذ مغناطيسي — عايِر الهاتف بشكل 8"
+                )
+            }
+        }
+        interferenceBadgeTv.visibility = View.VISIBLE
     }
 
     // ---------------------------------------------------------------- language + theme
@@ -424,6 +516,30 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             setOnClickListener { openLocationPicker() }
         }
         root.addView(locBadge, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+
+        // Next Prayer Mini-Pill (read-only from SahlAdhan when installed; GONE otherwise)
+        nextPrayerPill = TextView(this).apply {
+            textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setTextColor(if (dark) SAHL_EMERALD else GREEN)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+            isClickable = true
+            background = GradientDrawable().apply {
+                setColor(if (dark) Color.parseColor("#0D2F26") else Color.parseColor("#E6F4EF"))
+                setStroke(dp(1), SAHL_GOLD)
+                cornerRadius = dp(999).toFloat()
+            }
+            setOnClickListener {
+                runCatching {
+                    val launch = packageManager.getLaunchIntentForPackage(SahlPrayerPillClient.ADHAN_PACKAGE)
+                    if (launch != null) startActivity(launch)
+                }
+            }
+        }
+        root.addView(nextPrayerPill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(6)
+        })
 
         // Mode toggle bar: Compass | Satellite Map | Magnet-Free Sun & Moon
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -698,6 +814,22 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         }
         root.addView(statusTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
+        // Compact Sun-Qibla Verification Strip (shown when the sun is up for magnet-free sanity check)
+        sunQiblaStrip = TextView(this).apply {
+            textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setTextColor(if (dark) SAHL_GOLD else Color.parseColor("#7A5908"))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            visibility = View.GONE
+            isClickable = true
+            background = GradientDrawable().apply {
+                setColor(GOLD_SOFT)
+                setStroke(dp(1), GOLD)
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { setShadowMode(true) }
+        }
+        root.addView(sunQiblaStrip, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+
         // Live Hot / Cold Magnetic Cleanliness Meter (strict read-only diagnostic alongside calibration pill)
         radarCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -729,6 +861,29 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             textSize = 12.5f; setTypeface(typeface, Typeface.BOLD); setTextColor(MUTED)
         }
         radarCard.addView(radarCoachTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(5) })
+        interferenceBadgeTv = TextView(this).apply {
+            textSize = 11.8f; setTypeface(typeface, Typeface.BOLD); gravity = Gravity.CENTER
+            setTextColor(if (dark) Color.parseColor("#FFD275") else Color.parseColor("#8A4A08"))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            isClickable = true
+            background = GradientDrawable().apply {
+                setColor(if (dark) Color.parseColor("#3B290E") else Color.parseColor("#FFF0D1"))
+                setStroke(dp(1), Color.parseColor("#D99429"))
+                cornerRadius = dp(10).toFloat()
+            }
+            setOnClickListener {
+                if (cachedSunCanVerify) {
+                    setShadowMode(true)
+                } else {
+                    calibExpanded = true
+                    calibCard.visibility = View.VISIBLE
+                    calibView.visibility = View.VISIBLE
+                    calibToggleTv.text = t("Hide calibration helper", "إخفاء مساعد المعايرة")
+                }
+            }
+        }
+        radarCard.addView(interferenceBadgeTv, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(7) })
         root.addView(radarCard, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
 
         // One-tap Verified Carry-In Lock / Release Magnet-Free Lock button
@@ -1043,7 +1198,8 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
     private fun updateMapBadges(qBearing: Double, customPin: Boolean, @Suppress("UNUSED_PARAMETER") rotWithPhone: Boolean) {
         val badge = QiblaMapMath.formatBearingBadge(qBearing, ar)
-        val km = if (!lat.isNaN()) String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt()) else "—"
+        val kmVal = if (!lat.isNaN()) SunQiblaCalculator.wgs84GeodesicToKaaba(lat, lon).distanceKm else Double.NaN
+        val km = if (kmVal.isFinite()) String.format(Locale.US, "%,.1f", kmVal) else "—"
         mapBearingBadge.text = "$badge · $km ${t("km", "كم")}"
         mapSavePinBtn.visibility = if (customPin) View.VISIBLE else View.GONE
         mapHintTv.text = when {
@@ -2085,6 +2241,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             handler.post(ticker)
         }
         updates.onResume()
+        refreshNextPrayerPill(force = true)
         if (kaabaTestRestore) { kaabaTestMode = true; kaabaTestRestore = false }
         tools.onResume()
     }
@@ -2994,6 +3151,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         calibCard.visibility = View.GONE
         radarCard.visibility = View.GONE
+        sunQiblaStrip.visibility = View.GONE
         carryLockBtn.visibility = View.GONE
         indoorRescueCard.visibility = View.GONE
         renderAverageBar()
@@ -3013,6 +3171,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             turnTv.visibility = View.VISIBLE
             statusTv.visibility = View.VISIBLE
             radarCard.visibility = View.GONE
+            sunQiblaStrip.visibility = View.GONE
             carryLockBtn.visibility = View.GONE
             indoorRescueCard.visibility = View.GONE
             qView.shadowMode = false
@@ -3051,6 +3210,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
             turnTv.visibility = View.GONE
             statusTv.visibility = View.GONE
             radarCard.visibility = View.GONE
+            sunQiblaStrip.visibility = View.GONE
             carryLockBtn.visibility = View.GONE
             indoorRescueCard.visibility = View.GONE
             calibCard.visibility = View.GONE
@@ -3073,14 +3233,17 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
         globe.visibility = if (detailed && q.isFinite()) View.VISIBLE else View.GONE
         if (detailed && (globe.userLat != lat || globe.userLon != lon)) {
             globe.userLat = lat; globe.userLon = lon
+            val wgsKm = SunQiblaCalculator.wgs84GeodesicToKaaba(lat, lon).distanceKm
+            val kmFmt = if (wgsKm.isFinite()) String.format(Locale.US, "%,.1f", wgsKm) else "—"
             globe.label = t("Shortest path over the Earth to Makkah · ", "أقصر طريق على سطح الأرض إلى مكة · ") +
-                String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt()) + t(" km", " كم")
+                kmFmt + t(" km (WGS-84)", " كم (WGS-84)")
             globe.invalidate()
         }
 
         if (detailed) {
             val dec = (g?.declination ?: 0f).toDouble()
-            val km = String.format(Locale.US, "%,d", Astro.distanceKm(lat, lon).toInt())
+            val wgsGeo = SunQiblaCalculator.wgs84GeodesicToKaaba(lat, lon)
+            val km = if (wgsGeo.distanceKm.isFinite()) String.format(Locale.US, "%,.1f", wgsGeo.distanceKm) else "—"
             val decTxt = (if (dec >= 0) "+" else "") + f1(dec) + "°"
             val qTxt = if (q.isFinite()) f1(q) + "°" else "—"
             val trimLineEn = if (deviceTrimDeg != 0.0) {
@@ -3118,9 +3281,12 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
 
         if (shadowMode && q.isFinite()) {
             kaabaTestBtn.visibility = View.GONE
+            sunQiblaStrip.visibility = View.GONE
             renderShadowMode(q, nowMs)
             return
         }
+
+        updateSunQiblaStrip(nowMs)
 
         qView.shadowMode = false
         skyTuneBtn.visibility = View.GONE
@@ -3208,6 +3374,7 @@ class MainActivity : Activity(), SensorEventListener, LocationListener {
                                     else t("Measuring magnetic field…", "جارٍ قياس المجال المغناطيسي…")
             }
             meter.invalidate()
+            updateInterferenceBadge()
         }
         renderAverageBar()
 
